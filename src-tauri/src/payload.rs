@@ -11,9 +11,11 @@
 //! wars (addon `wars`, HH-136) go with that character, so a character with kills or wars
 //! but no deaths uploads too.
 //! Each character's own punishments (addon `punishments`: a Bully or a Deadbeat killed
-//! who was not WANTED) go with that character like its catches.
-//! The catches other HeadHunters' addons told ours about in game (origin `peer`, never
-//! relayed ones; website WEB-123) go with the last played character, naming their hunter.
+//! who was not WANTED) go with that character like its catches; the ones other
+//! HeadHunters' addons told ours about go like their catches, naming their punisher.
+//! The catches other HeadHunters' addons told ours about in game (origin `peer`, and
+//! relayed ones the addon confirmed from a second source; website WEB-123) go with the
+//! last played character, naming their hunter.
 //! Each WoW Forever character's own gang actions (addon `gangActions`, HH-155) go with
 //! that character, each once; what came of them comes back with the download.
 //! Demo and simulated records are never sent.
@@ -142,12 +144,20 @@ pub struct Sent {
     /// The newest punishment sent (the addon's `punishments[].t`).
     #[serde(default)]
     pub punishments: i64,
-    /// The newest catch heard from another HeadHunter sent (the addon's `justice[].t`,
-    /// origin `peer`); from 0, so the first sync with it sends the 30 days the addon keeps.
-    /// The newest of all the account's characters counts, so playing another one sends
-    /// nothing twice.
+    /// The newest catch heard from another HeadHunter that 1.0.3 sent (the addon's
+    /// `justice[].t`, origin `peer`): a peer's catch from then or before went already. No
+    /// longer moves; `heard_catches` took its place.
     #[serde(default)]
     pub peer_catches: i64,
+    /// The heard catches sent (the addon's `justice[].id`), peer and confirmed relayed ones:
+    /// by id, as a relayed one is confirmed, or turns into a peer's, after newer ones went.
+    /// Every character's ids count, so playing another one sends nothing twice; only the
+    /// ids the addon still keeps stay.
+    #[serde(default)]
+    pub heard_catches: BTreeSet<String>,
+    /// The heard punishments sent (the addon's `punishments[].id`), as `heard_catches`.
+    #[serde(default)]
+    pub heard_punishments: BTreeSet<String>,
     /// The newest gang action sent (the addon's `gangActions[].t`).
     #[serde(default)]
     pub gang_actions: i64,
@@ -430,8 +440,8 @@ pub struct Catch {
     pub outlaw: PlayerRef,
     pub map_id: Option<i64>,
     pub killer_name: Option<String>,
-    /// Another HeadHunter who made a catch the addon heard straight from their addon in
-    /// game (origin `peer`, website WEB-123); none for our own catches.
+    /// Another HeadHunter who made a catch the addon heard about in game (origin `peer`, or
+    /// `relay` once confirmed; website WEB-123); none for our own catches.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hunter: Option<PlayerRef>,
 }
@@ -444,6 +454,10 @@ pub struct Punishment {
     pub kind: String,
     pub map_id: Option<i64>,
     pub killer_name: Option<String>,
+    /// Another HeadHunter who punished them, heard about in game like a catch's hunter (a
+    /// punisher may never sync); none for our own punishments.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hunter: Option<PlayerRef>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -587,6 +601,8 @@ pub fn build(db: &Value, ctx: &Context, sent: impl Fn(&str) -> Sent) -> Result<V
 
     let own = keys.clone();
     let peer_catches_sent = keys.iter().map(|key| sent(key).peer_catches).max().unwrap_or(0);
+    let heard_catches_sent: BTreeSet<String> = keys.iter().flat_map(|key| sent(key).heard_catches).collect();
+    let heard_punishments_sent: BTreeSet<String> = keys.iter().flat_map(|key| sent(key).heard_punishments).collect();
     let mut uploads = Vec::new();
     for key in keys {
         let is_last = last_player.as_deref() == Some(key.as_str());
@@ -615,13 +631,13 @@ pub fn build(db: &Value, ctx: &Context, sent: impl Fn(&str) -> Sent) -> Result<V
         let mut catches: Vec<Catch> = catches_src.iter().filter_map(|j| catch(j, client)).collect();
         after.catches = max_t(&catches_src, already.catches);
 
-        let peer_src = if is_last {
-            newest_first_limited(peer_catches(db, &own), peer_catches_sent, MAX_CATCHES - catches.len())
-        } else {
-            Vec::new()
-        };
-        catches.extend(peer_src.iter().filter_map(|j| peer_catch(j, client)));
-        after.peer_catches = max_t(&peer_src, peer_catches_sent);
+        after.peer_catches = peer_catches_sent;
+        if is_last {
+            let heard = Heard { table: "justice", hunter_field: "hunter", sent: &heard_catches_sent, peer_sent_before: peer_catches_sent };
+            let (heard_src, sent_after) = heard.unsent(db, &own, MAX_CATCHES - catches.len());
+            catches.extend(heard_src.iter().filter_map(|j| heard_catch(j, client)));
+            after.heard_catches = sent_after;
+        }
 
         let punishments_src = newest_first_limited(
             values(&db["punishments"]).filter(|p| {
@@ -632,8 +648,15 @@ pub fn build(db: &Value, ctx: &Context, sent: impl Fn(&str) -> Sent) -> Result<V
             already.punishments,
             MAX_PUNISHMENTS,
         );
-        let punishments: Vec<Punishment> = punishments_src.iter().filter_map(|p| punishment(p, client)).collect();
+        let mut punishments: Vec<Punishment> = punishments_src.iter().filter_map(|p| punishment(p, client)).collect();
         after.punishments = max_t(&punishments_src, already.punishments);
+
+        if is_last {
+            let heard = Heard { table: "punishments", hunter_field: "by", sent: &heard_punishments_sent, peer_sent_before: 0 };
+            let (heard_src, sent_after) = heard.unsent(db, &own, MAX_PUNISHMENTS - punishments.len());
+            punishments.extend(heard_src.iter().filter_map(|p| heard_punishment(p, client)));
+            after.heard_punishments = sent_after;
+        }
 
         let (duels, duels_src) = if is_last {
             let src = newest_first_limited(
@@ -1047,19 +1070,60 @@ fn catch(j: &Value, client: Client) -> Option<Catch> {
     })
 }
 
-/// The catches other HeadHunters' addons told ours about in game (origin `peer`, website
-/// WEB-123), never relayed ones, not our own characters' and no demo ones. They go with the
-/// last played character, after its own catches, within the 500 catches an upload takes.
-fn peer_catches<'a>(db: &'a Value, own: &'a BTreeSet<String>) -> impl Iterator<Item = &'a Value> + 'a {
-    values(&db["justice"]).filter(move |j| {
-        text(&j["origin"]).as_deref() == Some("peer")
-            && !flag(&j["demo"])
-            && text(&j["hunter"]).is_some_and(|hunter| !own.contains(&hunter))
+/// The records of one addon table other HeadHunters' addons told ours about in game (website
+/// WEB-123): `peer` ones, heard straight from their author, and `relay` ones passed on at
+/// login catch-up that the addon confirmed from a second source (author, 2026-11-13); not
+/// our own characters' and no demo ones. They go with the last played character, after
+/// its own, within what an upload takes, each once by id.
+struct Heard<'a> {
+    table: &'static str,
+    /// The field naming the HeadHunter who made it: a catch's `hunter`, a punishment's `by`.
+    hunter_field: &'static str,
+    sent: &'a BTreeSet<String>,
+    /// A peer's record from then or before went already (`Sent.peer_catches`).
+    peer_sent_before: i64,
+}
+
+impl Heard<'_> {
+    /// The records not sent yet, oldest first, at most `limit`, and the ids sent after this
+    /// upload: the ones sent before that the addon still keeps, and these.
+    fn unsent<'v>(&self, db: &'v Value, own: &BTreeSet<String>, limit: usize) -> (Vec<&'v Value>, BTreeSet<String>) {
+        let mut records: Vec<&Value> = values(&db[self.table])
+            .filter(|r| {
+                let origin = text(&r["origin"]);
+                let heard = match origin.as_deref() {
+                    Some("peer") => int(&r["t"]).is_some_and(|t| t > self.peer_sent_before),
+                    Some("relay") => flag(&r["confirmed"]),
+                    _ => false,
+                };
+                heard
+                    && !flag(&r["demo"])
+                    && text(&r[self.hunter_field]).is_some_and(|hunter| !own.contains(&hunter))
+                    && !self.sent.contains(&id_of(r))
+            })
+            .collect();
+        records.sort_by_key(|r| int(&r["t"]));
+        records.truncate(limit);
+        let kept: BTreeSet<String> = values(&db[self.table]).map(id_of).collect();
+        let sent_after = self.sent.intersection(&kept).cloned().chain(records.iter().map(|r| id_of(r))).collect();
+        (records, sent_after)
+    }
+}
+
+/// A record's id in the addon: its `id`, else as the addon makes it, "outlaw:t" for a
+/// catch and "outlaw:t:by" for a punishment.
+fn id_of(r: &Value) -> String {
+    text(&r["id"]).unwrap_or_else(|| {
+        let id = format!("{}:{}", text(&r["outlaw"]).unwrap_or_default(), int(&r["t"]).unwrap_or(0));
+        match text(&r["by"]) {
+            Some(by) => format!("{id}:{by}"),
+            None => id,
+        }
     })
 }
 
-/// A peer's catch with its hunter; one whose outlaw or hunter is known only by GUID is left out.
-fn peer_catch(j: &Value, client: Client) -> Option<Catch> {
+/// A heard catch with its hunter; one whose outlaw or hunter is known only by GUID is left out.
+fn heard_catch(j: &Value, client: Client) -> Option<Catch> {
     let hunter = player_ref(&text(&j["hunter"])?, client)?;
     Some(Catch { hunter: Some(hunter), ..catch(j, client)? })
 }
@@ -1074,7 +1138,15 @@ fn punishment(p: &Value, client: Client) -> Option<Punishment> {
         kind,
         map_id: int(&p["map"]).or_else(|| int(&p["mapID"])).filter(|m| *m >= 1),
         killer_name: text(&p["killer"]).map(|k| split_key(&k, client).0),
+        hunter: None,
     })
+}
+
+/// Another HeadHunter's punishment with its punisher; one whose outlaw or punisher is
+/// known only by GUID is left out.
+fn heard_punishment(p: &Value, client: Client) -> Option<Punishment> {
+    let hunter = player_ref(&text(&p["by"])?, client)?;
+    Some(Punishment { hunter: Some(hunter), ..punishment(p, client)? })
 }
 
 fn duel(d: &Value, client: Client) -> Option<Duel> {
@@ -1540,6 +1612,7 @@ mod tests {
         let mut db = era_db();
         let justice = db["justice"].as_object_mut().unwrap();
         justice.insert("Relayed-Firemaw:180".into(), json!({ "outlaw": "Relayed-Firemaw", "t": 180, "hunter": "Someone-Firemaw", "origin": "relay" }));
+        justice.insert("Confirmed-Firemaw:120".into(), json!({ "id": "Confirmed-Firemaw:120", "outlaw": "Confirmed-Firemaw", "t": 120, "hunter": "Other-Firemaw", "origin": "relay", "confirmed": true }));
         justice.insert("Demo-Firemaw:190".into(), json!({ "outlaw": "Demo-Firemaw", "t": 190, "hunter": "Someone-Firemaw", "origin": "peer", "demo": true }));
         justice.insert("Mine-Firemaw:195".into(), json!({ "outlaw": "Mine-Firemaw", "t": 195, "hunter": "Alt-Firemaw", "origin": "peer" }));
 
@@ -1547,12 +1620,16 @@ mod tests {
         let main = by_key(&uploads, "Tessa-Firemaw");
         let own = main.payload.catches.iter().find(|c| c.t == 150).unwrap();
         let heard = main.payload.catches.iter().find(|c| c.t == 170).unwrap();
-        assert_eq!(main.payload.catches.len(), 2, "no relayed, demo or own characters' peer catches");
+        assert_eq!(main.payload.catches.len(), 3, "a confirmed relayed one, no unconfirmed relayed, demo or own characters' peer catches");
+        let relayed = main.payload.catches.iter().find(|c| c.t == 120).unwrap();
+        assert_eq!(relayed.hunter.as_ref().map(|h| h.name.as_str()), Some("Other"));
+        assert!(main.sent_after.heard_catches.contains("Confirmed-Firemaw:120"));
+        assert!(main.sent_after.heard_catches.contains("Other-Firemaw:170"), "a peer's by its id too");
         assert_eq!(own.hunter, None);
         assert_eq!(heard.outlaw.name, "Other");
         assert_eq!(heard.hunter.as_ref().map(|h| h.name.as_str()), Some("Someone"));
         assert_eq!(heard.hunter.as_ref().and_then(|h| h.realm.as_deref()), Some("Firemaw"));
-        assert_eq!(main.sent_after.peer_catches, 170);
+        assert_eq!(main.sent_after.peer_catches, 0, "no longer moves");
         assert_eq!(main.sent_after.catches, 160);
         assert!(by_key(&uploads, "Alt-Firemaw").payload.catches.is_empty(), "only with the last character");
 
@@ -1563,6 +1640,31 @@ mod tests {
         db["meta"]["player"]["key"] = json!("Alt-Firemaw");
         let switched = build(&db, &ctx(Client::Era), |key| sent.get(key).cloned().unwrap_or_default()).unwrap();
         assert!(switched.iter().all(|u| u.payload.catches.is_empty()), "not again after playing another character");
+
+        let mut later = db.clone();
+        later["justice"]["Relayed-Firemaw:180"]["confirmed"] = json!(true);
+        let confirmed_later = build(&later, &ctx(Client::Era), |key| sent.get(key).cloned().unwrap_or_default()).unwrap();
+        let late = by_key(&confirmed_later, "Alt-Firemaw");
+        assert_eq!(late.payload.catches.iter().map(|c| c.t).collect::<Vec<_>>(), vec![180], "confirmed after newer catches went, still sent once");
+    }
+
+    #[test]
+    fn sends_a_relayed_catch_turned_into_a_peers_after_newer_ones_went_and_no_peer_catch_1_0_3_sent() {
+        let mut db = era_db();
+        let justice = db["justice"].as_object_mut().unwrap();
+        justice.insert("Old-Firemaw:110".into(), json!({ "outlaw": "Old-Firemaw", "t": 110, "hunter": "Someone-Firemaw", "origin": "peer" }));
+        justice.insert("Late-Firemaw:130".into(), json!({ "outlaw": "Late-Firemaw", "t": 130, "hunter": "Someone-Firemaw", "origin": "relay" }));
+        let sent_by_1_0_3 = Sent { peer_catches: 120, ..Sent::default() };
+
+        let uploads = build(&db, &ctx(Client::Era), |_| sent_by_1_0_3.clone()).unwrap();
+        let main = by_key(&uploads, "Tessa-Firemaw");
+        assert_eq!(main.payload.catches.iter().filter(|c| c.hunter.is_some()).map(|c| c.t).collect::<Vec<_>>(), vec![170], "not the 1.0.3 one, nor the unconfirmed relayed one");
+
+        let sent: BTreeMap<String, Sent> = uploads.iter().map(|u| (u.key.clone(), u.sent_after.clone())).collect();
+        db["justice"]["Late-Firemaw:130"]["origin"] = json!("peer");
+        let later = build(&db, &ctx(Client::Era), |key| sent.get(key).cloned().unwrap_or_default()).unwrap();
+        let late = by_key(&later, "Tessa-Firemaw");
+        assert_eq!(late.payload.catches.iter().map(|c| c.t).collect::<Vec<_>>(), vec![130], "heard first-hand after a newer peer's went");
     }
 
     #[test]
@@ -2057,7 +2159,7 @@ mod tests {
         let uploads = build(&db, &ctx(Client::Era), |_| Sent::default()).unwrap();
         assert_eq!(uploads.len(), 1);
         let punishments = &uploads[0].payload.punishments;
-        assert_eq!(punishments.len(), 2, "our own only: no peer's, guid outlaw, unknown kind or demo");
+        assert_eq!(punishments.len(), 3, "our own and the peer's: no guid outlaw, unknown kind or demo");
         let bully = &punishments[0];
         assert_eq!((bully.t, bully.outlaw.name.as_str(), bully.outlaw.realm.as_deref()), (100, "Brute", Some("Firemaw")));
         assert_eq!((bully.kind.as_str(), bully.map_id, bully.killer_name.as_deref()), ("bully", Some(1434), Some("Tessa")));
@@ -2065,7 +2167,12 @@ mod tests {
         let json = serde_json::to_value(&uploads[0].payload).unwrap();
         assert_eq!(json["punishments"][1]["kind"], "deadbeat");
         assert_eq!(json["punishments"][1]["map_id"], serde_json::Value::Null);
+        assert_eq!((punishments[0].hunter.as_ref(), punishments[2].t), (None, 150));
+        assert_eq!(punishments[2].hunter.as_ref().map(|h| h.name.as_str()), Some("Rowan"), "heard: names the punisher");
+        assert_eq!(json["punishments"][2]["hunter"]["name"], "Rowan");
+        assert!(json["punishments"][0].get("hunter").is_none(), "our own: no hunter");
         assert_eq!(uploads[0].sent_after.punishments, 200);
+        assert!(uploads[0].sent_after.heard_punishments.contains("Grim-Firemaw:150:Rowan-Firemaw"), "by the addon's id");
 
         let later = build(&db, &ctx(Client::Era), |_| uploads[0].sent_after.clone()).unwrap();
         assert!(later.is_empty(), "sent once");
@@ -2073,6 +2180,28 @@ mod tests {
         let none = build(&era_db(), &ctx(Client::Era), |_| Sent::default()).unwrap();
         let json = serde_json::to_value(&by_key(&none, "Tessa-Firemaw").payload).unwrap();
         assert!(json.get("punishments").is_none(), "left out when there are none");
+    }
+
+    #[test]
+    fn sends_the_confirmed_relayed_punishments_once_with_their_punisher() {
+        let mut db = era_db();
+        db["punishments"] = json!({
+            "Brute-Firemaw:120:Rowan-Firemaw": { "id": "Brute-Firemaw:120:Rowan-Firemaw", "outlaw": "Brute-Firemaw", "t": 120, "by": "Rowan-Firemaw", "kind": "bully", "origin": "relay", "confirmed": true },
+            "Sly-Firemaw:130:Rowan-Firemaw": { "id": "Sly-Firemaw:130:Rowan-Firemaw", "outlaw": "Sly-Firemaw", "t": 130, "by": "Rowan-Firemaw", "kind": "bully", "origin": "relay" },
+            "Grim-Firemaw:140:Alt-Firemaw": { "id": "Grim-Firemaw:140:Alt-Firemaw", "outlaw": "Grim-Firemaw", "t": 140, "by": "Alt-Firemaw", "kind": "bully", "origin": "peer" }
+        });
+
+        let uploads = build(&db, &ctx(Client::Era), |_| Sent::default()).unwrap();
+        let main = by_key(&uploads, "Tessa-Firemaw");
+        assert_eq!(main.payload.punishments.iter().map(|p| p.t).collect::<Vec<_>>(), vec![120], "confirmed only, and no own character's");
+        assert_eq!(main.payload.punishments[0].hunter.as_ref().map(|h| h.name.as_str()), Some("Rowan"));
+        assert!(main.sent_after.heard_punishments.contains("Brute-Firemaw:120:Rowan-Firemaw"));
+        assert!(by_key(&uploads, "Alt-Firemaw").payload.punishments.is_empty(), "only with the last character");
+
+        let sent: BTreeMap<String, Sent> = uploads.iter().map(|u| (u.key.clone(), u.sent_after.clone())).collect();
+        db["punishments"]["Sly-Firemaw:130:Rowan-Firemaw"]["confirmed"] = json!(true);
+        let later = build(&db, &ctx(Client::Era), |key| sent.get(key).cloned().unwrap_or_default()).unwrap();
+        assert_eq!(by_key(&later, "Tessa-Firemaw").payload.punishments.iter().map(|p| p.t).collect::<Vec<_>>(), vec![130], "each once, the late confirmed one too");
     }
 
     #[test]
