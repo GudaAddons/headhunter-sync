@@ -300,6 +300,10 @@ pub struct WarFighter {
     pub guild: Option<String>,
     pub first: i64,
     pub last: i64,
+    /// Seen hitting the other side, not only targeting (addon HH-165, APP-028); none from
+    /// older addons, which keep the website's earlier rules.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proven: Option<bool>,
 }
 
 /// An honorable kill the game gave the character: `seq` tells apart kills in the same
@@ -1383,6 +1387,7 @@ fn war_fighter(key: &str, f: &Value, client: Client) -> Option<WarFighter> {
         guild: text(&f["guild"]).map(|g| g.chars().take(64).collect()),
         first: int(&f["first"])?,
         last: int(&f["last"])?,
+        proven: f["proven"].as_bool(),
     })
 }
 
@@ -2376,7 +2381,7 @@ mod tests {
                   "fighters": {
                       "Tessa-Firemaw": { "side": "ally", "faction": "Alliance", "first": 100, "last": 900 },
                       "Gank-Stonespine": { "side": "enemy", "faction": "Horde", "class": "ROGUE", "race": "Scourge",
-                                           "level": 60, "guild": "Red Hand", "first": 200, "last": 800 },
+                                           "level": 60, "guild": "Red Hand", "first": 200, "last": 800, "proven": true },
                       "guid:Player-1-0001": { "side": "enemy", "first": 300, "last": 300 }
                   } },
                 { "id": "Tessa-Firemaw:1436:2000", "by": "Tessa-Firemaw", "zone": 1436, "started": 2000,
@@ -2398,6 +2403,9 @@ mod tests {
         let gank = war.fighters.iter().find(|f| f.name == "Gank").unwrap();
         assert_eq!(gank.realm.as_deref(), Some("Stonespine"));
         assert_eq!(gank.side, "enemy");
+        assert_eq!(gank.proven, Some(true), "proven passes through");
+        let tessa = war.fighters.iter().find(|f| f.name == "Tessa").unwrap();
+        assert_eq!(tessa.proven, None, "an older addon's fighter has no mark");
         assert_eq!(gank.faction.as_deref(), Some("horde"));
         assert_eq!(gank.class.as_deref(), Some("rogue"));
         assert_eq!(gank.race.as_deref(), Some("undead"));
