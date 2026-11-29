@@ -51,6 +51,8 @@ pub const MAX_GANG_ACTIONS: usize = 100;
 const GANG_ACTION_KINDS: [&str; 7] = ["create", "invite", "accept", "leave", "kick", "rename", "lead"];
 /// The addon keeps at most 300 fighters a war (its Alerts/Wars.lua).
 pub const MAX_WAR_FIGHTERS: usize = 300;
+/// A war's highest fire level, from a Skirmish (1) to a Great War (4), as the addon's Alerts/Hotspots.lua counts them.
+const MAX_PEAK_FIRE: i64 = 4;
 /// The addon's field for the Forever server number (`meta.player`, `deaths[].victim`).
 const SERVER_FIELD: &str = "server";
 /// The screenshot statuses the addon writes on a death (Sync/Screenshots.lua STATUS).
@@ -1356,7 +1358,7 @@ fn war(w: &Value, client: Client) -> Option<War> {
         map_id: int(&w["zone"]).filter(|m| *m >= 1)?,
         started: int(&w["started"])?,
         ended: int(&w["ended"])?,
-        peak_fire: int(&w["peak"]).map(|p| p.clamp(1, 3)).unwrap_or(1),
+        peak_fire: int(&w["peak"]).map(|p| p.clamp(1, MAX_PEAK_FIRE)).unwrap_or(1),
         layers,
         kills: int(&w["kills"]).filter(|k| *k >= 0).unwrap_or(0),
         honor: int(&w["honor"]).filter(|h| *h >= 0).unwrap_or(0),
@@ -2380,7 +2382,7 @@ mod tests {
                 { "id": "Tessa-Firemaw:1436:2000", "by": "Tessa-Firemaw", "zone": 1436, "started": 2000,
                   "lastHot": 2100, "peak": 1, "layers": [], "kills": 0, "honor": 0, "deaths": 0, "fighters": {} },
                 { "id": "Alt-Firemaw:1417:100", "by": "Alt-Firemaw", "zone": 1417, "started": 100, "ended": 700,
-                  "lastHot": 700, "peak": 3, "layers": [], "kills": 1, "honor": 9, "deaths": 0, "fighters": {} }
+                  "lastHot": 700, "peak": 5, "layers": [], "kills": 1, "honor": 9, "deaths": 0, "fighters": {} }
             ]
         });
         let uploads = build(&db, &ctx(Client::Era), |_| Sent::default()).unwrap();
@@ -2402,6 +2404,7 @@ mod tests {
         assert_eq!(gank.guild.as_deref(), Some("Red Hand"));
         assert_eq!(of("Tessa-Firemaw").sent_after.wars, 900);
         assert_eq!(of("Alt-Firemaw").payload.wars.len(), 1, "a character's war goes with that character");
+        assert_eq!(of("Alt-Firemaw").payload.wars[0].peak_fire, 4, "at most a Great War");
 
         let later = build(&db, &ctx(Client::Era), |key| uploads.iter().find(|u| u.key == key).unwrap().sent_after.clone()).unwrap();
         assert!(later.iter().all(|u| u.payload.wars.is_empty()), "sent once");
