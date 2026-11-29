@@ -413,6 +413,12 @@ pub struct Death {
     /// no_app or failed; none from older addons and for deaths others shared
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shot: Option<String>,
+    /// Pressed (addon HH-166, APP-029): the victim's HP percent at the enemy's first hit when
+    /// it was low, and whether mobs were on them; none when not pressed or not known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pressed_hp: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pressed_mobs: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Default)]
@@ -1030,6 +1036,8 @@ fn death(d: &Value, client: Client) -> Option<Death> {
         classification,
         attackers,
         shot: text(&d["shot"]).filter(|s| SHOT_STATUSES.contains(&s.as_str())),
+        pressed_hp: int(&d["pressed"]["hp"]).filter(|hp| (0..=100).contains(hp)),
+        pressed_mobs: d["pressed"]["mobs"].as_bool().filter(|mobs| *mobs),
     })
 }
 
@@ -1552,7 +1560,8 @@ mod tests {
                 { "id": "Tessa-Firemaw:100", "t": 100, "victim": { "key": "Tessa-Firemaw", "level": 41, "class": "PRIEST", "race": "Scourge" },
                   "killer": { "key": "Brute-Firemaw", "level": -1, "class": "WARRIOR", "race": "Human", "sex": 3 },
                   "assists": [ { "name": "Sly", "guid": "Player-1-ABC", "level": 58, "class": "ROGUE", "race": "NightElf" } ],
-                  "mapID": 1434, "x": 0.5, "y": 0.25, "confidence": "exact", "classification": "coward", "shot": "taken" },
+                  "mapID": 1434, "x": 0.5, "y": 0.25, "confidence": "exact", "classification": "coward", "shot": "taken",
+                  "pressed": { "hp": 20, "mobs": true } },
                 { "id": "Alt-Firemaw:200", "t": 200, "victim": { "key": "Alt-Firemaw", "level": 20, "class": "MAGE", "race": "Troll" },
                   "killer": { "key": "Brute-Firemaw", "level": 30, "race": "Human" },
                   "mapID": 1413, "confidence": "inferred", "classification": "normal", "shot": "bogus" },
@@ -1706,8 +1715,10 @@ mod tests {
         assert_eq!(json["character"]["realm_type"], serde_json::Value::Null);
         assert!(json["deaths"][0]["attackers"][1].get("skull").is_none(), "skull only when true");
         assert_eq!(death.shot.as_deref(), Some("taken"), "the screenshot status of the death");
+        assert_eq!((death.pressed_hp, death.pressed_mobs), (Some(20), Some(true)), "Pressed from the addon");
         let alt = &by_key(&uploads, "Alt-Firemaw").payload;
         assert_eq!(alt.deaths[0].shot, None, "an unknown status stays out");
+        assert_eq!((alt.deaths[0].pressed_hp, alt.deaths[0].pressed_mobs), (None, None), "not pressed");
         assert!(serde_json::to_value(alt).unwrap()["deaths"][0].get("shot").is_none(), "left out, not null");
     }
 
