@@ -1,10 +1,12 @@
 # A version tag (npm version 0.2.0 && git push --follow-tags) builds the production
-# app for Windows and macOS, signs the updates and publishes a GitHub release with
+# app for Windows, macOS and Linux, signs the updates and publishes a GitHub release with
 # latest.json, which installed apps check for updates.
 #
 # Release files carry the system in their names:
 #   HeadHunter-Sync_<version>_Windows-setup.exe
 #   HeadHunter-Sync_<version>_macOS.dmg (universal: Apple Silicon and Intel)
+#   HeadHunter-Sync_<version>_Linux.AppImage (x86_64; updates itself like the others)
+#   HeadHunter-Sync_<version>_Linux.deb (Debian and Ubuntu; updated by installing the new one)
 # The update signatures live inside latest.json, so the .sig files are not uploaded.
 #
 # "Run workflow" (workflow_dispatch) is a dry run: the same build and signing, but only a
@@ -47,6 +49,10 @@ jobs:
             system: macOS
             args: --target universal-apple-darwin --bundles app,dmg
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+          - runner: ubuntu-22.04
+            system: Linux
+            args: --bundles appimage,deb
+            rust_targets: ''
     runs-on: ${{ matrix.runner }}
     env:
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' }}
@@ -85,6 +91,13 @@ jobs:
           else
             echo "name=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Install the Linux build libraries
+        if: matrix.system == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libdbus-1-dev libssl-dev libxdo-dev patchelf pkg-config build-essential file
 
       - uses: actions/setup-node@v5
         with:
@@ -161,6 +174,7 @@ jobs:
             Download the file for your system:
             - **Windows:** `HeadHunter-Sync_..._Windows-setup.exe`
             - **macOS:** `HeadHunter-Sync_..._macOS.dmg` (Apple Silicon and Intel). The first time, right-click the app and choose Open, as it is not signed by Apple yet.
+            - **Linux:** `HeadHunter-Sync_..._Linux.AppImage` (make it executable and run it; it updates itself) or `HeadHunter-Sync_..._Linux.deb` for Debian and Ubuntu.
 
             Installed apps offer this update on their own.
           releaseDraft: ${{ env.DRY_RUN == 'true' }}

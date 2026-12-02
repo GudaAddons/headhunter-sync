@@ -57,7 +57,8 @@ fn autodetect() -> bool {
     crate::config::is_production() || std::env::var_os("HEADHUNTER_NO_AUTODETECT").is_none()
 }
 
-/// WoW folders to look in: registry, common paths, then the player's own picks.
+/// WoW folders to look in: registry, common paths, Wine prefixes on Linux, then the
+/// player's own picks.
 pub fn wow_folders(picked: &[PathBuf]) -> Vec<PathBuf> {
     let mut folders: Vec<PathBuf> = Vec::new();
     if autodetect() {
@@ -69,6 +70,7 @@ pub fn wow_folders(picked: &[PathBuf]) -> Vec<PathBuf> {
         ] {
             folders.push(PathBuf::from(common));
         }
+        folders.extend(linux_folders());
     }
     for folder in picked {
         folders.push(if is_game_folder(folder) { folder.parent().map(Path::to_path_buf).unwrap_or_default() } else { folder.clone() });
@@ -297,6 +299,56 @@ fn registry_folders() -> Vec<PathBuf> {
     Vec::new()
 }
 
+#[cfg(target_os = "linux")]
+fn linux_folders() -> Vec<PathBuf> {
+    std::env::var_os("HOME").map(|home| wine_folders(Path::new(&home))).unwrap_or_default()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_folders() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Wine prefixes the Linux launchers make, under the home folder: plain Wine, Lutris
+/// (`~/Games/<game>`), Steam's Proton (native and Flatpak) and Bottles (native and Flatpak).
+/// A `*` is any one folder, such as Steam's game number.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const WINE_PREFIXES: [&str; 7] = [
+    ".wine",
+    "Games/*",
+    ".steam/steam/steamapps/compatdata/*/pfx",
+    ".local/share/Steam/steamapps/compatdata/*/pfx",
+    ".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/compatdata/*/pfx",
+    ".local/share/bottles/bottles/*",
+    ".var/app/com.usebottles.bottles/data/bottles/bottles/*",
+];
+
+/// The WoW folders inside the Wine prefixes under `home`, where Battle.net installs to its
+/// Windows default (`C:\Program Files (x86)\World of Warcraft`). A WoW folder anywhere
+/// else in a prefix is picked by hand, as on Windows.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn wine_folders(home: &Path) -> Vec<PathBuf> {
+    let mut prefixes = Vec::new();
+    for part in WINE_PREFIXES.iter().map(|prefix| prefix.split('/').collect::<Vec<_>>()) {
+        let mut found = vec![home.to_path_buf()];
+        for step in part {
+            found = found
+                .iter()
+                .flat_map(|folder| match step {
+                    "*" => fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect(),
+                    name => vec![folder.join(name)],
+                })
+                .collect();
+        }
+        prefixes.extend(found);
+    }
+    prefixes
+        .iter()
+        .flat_map(|prefix| ["Program Files (x86)", "Program Files"].map(|programs| prefix.join("drive_c").join(programs).join("World of Warcraft")))
+        .filter(|folder| folder.is_dir())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,6 +435,28 @@ mod tests {
         fs::write(forever.join("Interface").join("AddOns").join("HeadHunter").join("HeadHunter.toc"), "## Version: 1.0.2\n").unwrap();
         assert!(find_in(&root)[0].has_addon, "synced once it is");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn finds_wow_in_the_wine_prefixes_of_the_linux_launchers() {
+        let home = std::env::temp_dir().join(format!("hh-wow-home-{}", std::process::id()));
+        let programs = |prefix: &Path, folder: &str| prefix.join("drive_c").join(folder).join("World of Warcraft");
+        let wine = programs(&home.join(".wine"), "Program Files (x86)");
+        let lutris = programs(&home.join("Games").join("battlenet"), "Program Files (x86)");
+        let proton = programs(&home.join(".steam/steam/steamapps/compatdata/2147483651/pfx"), "Program Files");
+        let bottles = programs(&home.join(".var/app/com.usebottles.bottles/data/bottles/bottles/Gaming"), "Program Files (x86)");
+        for folder in [&wine, &lutris, &proton, &bottles] {
+            game(folder, "_forever_", "wowf");
+        }
+        fs::create_dir_all(home.join("Games").join("elsewhere").join("drive_c")).unwrap();
+
+        let mut found = wine_folders(&home);
+        found.sort();
+        let mut want = vec![wine.clone(), lutris.clone(), proton.clone(), bottles.clone()];
+        want.sort();
+        assert_eq!(found, want, "plain Wine, Lutris, Proton and Flatpak Bottles; a prefix without WoW adds nothing");
+        assert!(wine_folders(&home.join("nobody")).is_empty(), "a home without prefixes");
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

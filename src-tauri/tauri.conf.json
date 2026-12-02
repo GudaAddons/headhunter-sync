@@ -39,7 +39,12 @@
   "bundle": {
     "active": true,
     "createUpdaterArtifacts": true,
-    "targets": ["nsis", "msi"],
+    "targets": ["nsis", "msi", "appimage", "deb"],
+    "linux": {
+      "deb": {
+        "depends": ["libayatana-appindicator3-1"]
+      }
+    },
     "shortDescription": "Uploads your HeadHunter addon data to the HeadHunter bounty board",
     "longDescription": "HeadHunter Sync reads the HeadHunter addon's saved data (WTF\\Account\\<account>\\SavedVariables\\HeadHunter.lua) and sends your deaths, catches, duels and bounty to the HeadHunter website.",
     "icon": [
