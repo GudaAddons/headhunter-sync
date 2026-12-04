@@ -26,27 +26,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const FORMAT_VERSION: u8 = 1;
-pub const MAX_DEATHS: usize = 500;
-pub const MAX_CATCHES: usize = 500;
-pub const MAX_PUNISHMENTS: usize = 500;
-pub const MAX_DUELS: usize = 2000;
-pub const MAX_BOUNTY_EVENTS: usize = 500;
-pub const MAX_ZONES: usize = 200;
-pub const MAX_POSTERS: usize = 200;
-pub const MAX_PAYMENTS: usize = 500;
-pub const MAX_SHARED_DEATHS: usize = 500;
-pub const MAX_EVENT_RESULTS: usize = 200;
-/// The addon keeps at most 2000 enemies (its Core/Database.lua).
-pub const MAX_KNOWN_PLAYERS: usize = 2000;
-pub const MAX_GLASSES: usize = 500;
-/// The website takes at most 2000 a upload (`StoreUploadRequest::MAX_HONOR_KILLS`).
-pub const MAX_HONOR_KILLS: usize = 2000;
-/// The website takes at most 100 wars an upload (`StoreUploadRequest::MAX_WARS`).
-pub const MAX_WARS: usize = 100;
-/// The website takes at most 500 witness records an upload (`StoreUploadRequest::MAX_WITNESSES`).
-pub const MAX_WITNESSES: usize = 500;
-/// The website takes at most 100 gang actions an upload (`StoreUploadRequest::MAX_GANG_ACTIONS`).
-pub const MAX_GANG_ACTIONS: usize = 100;
+/// The records of one list in one upload; the rest go in the next upload of the same sync
+/// (`sync.rs` sends until a character is caught up). The website takes more (500 to 2000
+/// a list, `StoreUploadRequest`), but checking a full upload of every list took it over a
+/// minute (a first sync of 2156 records timed out, 2026-12-04).
+pub const BATCH: usize = 100;
+pub const MAX_DEATHS: usize = BATCH;
+pub const MAX_CATCHES: usize = BATCH;
+pub const MAX_PUNISHMENTS: usize = BATCH;
+pub const MAX_DUELS: usize = BATCH;
+pub const MAX_BOUNTY_EVENTS: usize = BATCH;
+pub const MAX_ZONES: usize = BATCH;
+pub const MAX_POSTERS: usize = BATCH;
+pub const MAX_PAYMENTS: usize = BATCH;
+pub const MAX_SHARED_DEATHS: usize = BATCH;
+pub const MAX_EVENT_RESULTS: usize = BATCH;
+pub const MAX_KNOWN_PLAYERS: usize = BATCH;
+pub const MAX_GLASSES: usize = BATCH;
+pub const MAX_HONOR_KILLS: usize = BATCH;
+pub const MAX_WARS: usize = BATCH;
+pub const MAX_WITNESSES: usize = BATCH;
+pub const MAX_GANG_ACTIONS: usize = BATCH;
 /// What a gang action can be (the website's `GangActionKind`).
 const GANG_ACTION_KINDS: [&str; 7] = ["create", "invite", "accept", "leave", "kick", "rename", "lead"];
 /// The addon keeps at most 300 fighters a war (its Alerts/Wars.lua).
@@ -799,7 +799,7 @@ pub fn build(db: &Value, ctx: &Context, sent: impl Fn(&str) -> Sent) -> Result<V
         // The enemies seen since last time; and what a killer's record lacks, from them
         let enemies = &db["enemies"];
         let (known_players, known_src) = if is_last {
-            let src = newest_seen_limited(enemies, already.known_players, MAX_KNOWN_PLAYERS);
+            let src = oldest_seen_limited(enemies, already.known_players, MAX_KNOWN_PLAYERS);
             (src.iter().filter_map(|(key, e)| known_player(key, e, client)).collect(), src)
         } else {
             (Vec::new(), Vec::new())
@@ -1531,15 +1531,16 @@ fn race_entry(race: &str) -> Option<&'static (&'static str, &'static str, Option
     RACES.iter().find(|(token, _, _)| *token == race)
 }
 
-/// The addon's enemies (key -> record) seen after `after`, newest first, at most `limit`.
-fn newest_seen_limited(enemies: &Value, after: i64, limit: usize) -> Vec<(String, Value)> {
+/// The addon's enemies (key -> record) seen after `after`, oldest first, at most `limit`,
+/// so the next upload goes on from the last one sent.
+fn oldest_seen_limited(enemies: &Value, after: i64, limit: usize) -> Vec<(String, Value)> {
     let Some(map) = enemies.as_object() else { return Vec::new() };
     let mut seen: Vec<(String, Value)> = map
         .iter()
         .filter(|(_, e)| int(&e["lastSeen"]).unwrap_or(0) > after)
         .map(|(key, e)| (key.clone(), e.clone()))
         .collect();
-    seen.sort_by_key(|(_, e)| std::cmp::Reverse(int(&e["lastSeen"]).unwrap_or(0)));
+    seen.sort_by_key(|(_, e)| int(&e["lastSeen"]).unwrap_or(0));
     seen.truncate(limit);
     seen
 }
@@ -2021,11 +2022,30 @@ mod tests {
         assert_eq!((killer.sex, killer.race.as_deref(), killer.class.as_deref()), (Some(3), Some("night_elf"), Some("priest")), "filled from the enemy record");
 
         let known: Vec<(&str, Option<i64>)> = wren.payload.known_players.iter().map(|p| (p.name.as_str(), p.sex)).collect();
-        assert_eq!(known, vec![("Sickgirl Fs", Some(3)), ("Grim Reaver", Some(2))], "newest first, only enemies with something to tell");
+        assert_eq!(known, vec![("Grim Reaver", Some(2)), ("Sickgirl Fs", Some(3))], "oldest first, only enemies with something to tell");
         assert_eq!(wren.sent_after.known_players, 500);
 
         let later = build(&db, &ctx(Client::Forever), |_| wren.sent_after.clone()).unwrap();
         assert!(later.is_empty(), "nothing new: no upload");
+    }
+
+    #[test]
+    fn a_long_history_goes_in_batches_and_none_is_lost() {
+        let enemies: serde_json::Map<String, Value> = (1..=250)
+            .map(|i| (format!("Foe {i}"), json!({ "key": format!("Foe {i}"), "race": "Orc", "lastSeen": i })))
+            .collect();
+        let db = json!({ "meta": { "client": "forever", "player": { "key": "Wren Gale", "level": 14, "server": 4620 } }, "enemies": enemies });
+        let mut sent = Sent::default();
+        let mut batches = Vec::new();
+        let mut names = BTreeSet::new();
+        while let Some(upload) = build(&db, &ctx(Client::Forever), |_| sent.clone()).unwrap().into_iter().next() {
+            batches.push(upload.payload.known_players.len());
+            names.extend(upload.payload.known_players.iter().map(|p| p.name.clone()));
+            sent = upload.sent_after;
+            assert!(batches.len() <= 4, "it ends");
+        }
+        assert_eq!(batches, vec![BATCH, BATCH, 50]);
+        assert_eq!(names.len(), 250, "every enemy went once");
     }
 
     #[test]

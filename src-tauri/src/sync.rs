@@ -25,6 +25,9 @@ use crate::{config, download, i18n, lua};
 const SETTLE: Duration = Duration::from_secs(5);
 /// Waits between tries while the website cannot be reached.
 const RETRY_STEPS: [u64; 4] = [30, 120, 600, 1800];
+/// Uploads of one character in one sync, each at most `payload::BATCH` records a list: a
+/// first sync of a long history goes in parts, and what is left waits for the next sync.
+const MAX_BATCHES: usize = 50;
 
 #[derive(Default)]
 struct Schedule {
@@ -301,6 +304,7 @@ impl Engine {
     }
 
     async fn sync_all(self: &Arc<Self>, app: &AppHandle) -> Result<(), Retry> {
+        let started = now();
         let Some(token) = store::token() else {
             return Err(Retry(i18n::t("Sign in to start syncing.")));
         };
@@ -324,6 +328,8 @@ impl Engine {
                     }
                 };
                 let context = context(&install, &install_settings, known_servers.clone(), installs::realm_ids(&account.saved_file));
+                let mut stalled: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+                for _ in 0..MAX_BATCHES {
                 let sent = self.state.lock().unwrap().sent.clone();
                 let mut uploads = Vec::new();
                 for home in payload::homes(&db) {
@@ -336,6 +342,10 @@ impl Engine {
                         continue;
                     };
                     uploads.extend(built.into_iter().map(|upload| (home.key.clone(), upload)));
+                }
+                uploads.retain(|(home, upload)| !stalled.contains(&store::state_key(&path, &account.name, home.as_deref(), &upload.key)));
+                if uploads.is_empty() {
+                    break;
                 }
 
                 for (home, upload) in uploads {
@@ -363,7 +373,15 @@ impl Engine {
                         if keep {
                             state.sent.insert(key.clone(), upload.sent_after.clone());
                         }
-                        state.results.insert(key, SyncResult { at: now(), outcome: name.into(), message: message.clone(), records, screenshots: 0 });
+                        let sent_before = if matches!(outcome, UploadOutcome::Sent) {
+                            state.results.get(&key).filter(|last| last.outcome == "sent" && last.at >= started).map_or(0, |last| last.records)
+                        } else {
+                            0
+                        };
+                        state.results.insert(key.clone(), SyncResult { at: now(), outcome: name.into(), message: message.clone(), records: records + sent_before, screenshots: 0 });
+                    }
+                    if !matches!(outcome, UploadOutcome::Sent) {
+                        stalled.insert(key);
                     }
                     self.save_state();
                     let _ = app.emit("status-changed", ());
@@ -382,6 +400,7 @@ impl Engine {
                         }
                         _ => {}
                     }
+                }
                 }
 
                 // After the records, so the website knows the deaths and catches they show
