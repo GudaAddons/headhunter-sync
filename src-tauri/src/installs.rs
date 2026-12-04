@@ -6,7 +6,7 @@
 //! keys, common install paths and folders the player picked: any folder near the WoW folder
 //! (`wow_folder_near`) is turned into the WoW folder before it is kept.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +15,8 @@ use serde::Serialize;
 use crate::payload::Client;
 
 const REGIONS: [&str; 5] = ["us", "eu", "kr", "tw", "cn"];
+/// The game's list of the account's characters, next to its `SavedVariables` folder.
+const CHARACTER_LIST: &str = "character-list-order.txt";
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Install {
@@ -205,6 +207,40 @@ fn accounts(game: &Path) -> Vec<Account> {
         .collect();
     accounts.sort_by(|a, b| a.name.cmp(&b.name));
     accounts
+}
+
+/// The realm ID of each WoW Forever server number of the account whose saved file this is,
+/// from the game's `WTF\Account\<account>\character-list-order.txt`; empty when the file
+/// is not there.
+pub fn realm_ids(saved_file: &Path) -> BTreeMap<i64, i64> {
+    saved_file
+        .parent()
+        .and_then(Path::parent)
+        .and_then(|account| fs::read_to_string(account.join(CHARACTER_LIST)).ok())
+        .map(|text| parse_realm_ids(&text))
+        .unwrap_or_default()
+}
+
+/// `<realm id> <server>-<guid> <order>` per character (seen on EU, 2026-12-04: `139 6951-0AC0AAD3 1`);
+/// other lines, as the `Version: 2` header, are skipped. A server listed under two realm IDs
+/// has none: all characters of one server share its realm.
+pub fn parse_realm_ids(text: &str) -> BTreeMap<i64, i64> {
+    let mut found: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let [realm, character, order] = parts.as_slice() else { continue };
+        let Some((server, guid)) = character.split_once('-') else { continue };
+        let (Ok(realm), Ok(server)) = (realm.parse::<i64>(), server.parse::<i64>()) else { continue };
+        let is_guid = !guid.is_empty() && guid.chars().all(|c| c.is_ascii_hexdigit());
+        if realm > 0 && server >= crate::payload::MIN_SERVER && is_guid && order.parse::<i64>().is_ok() {
+            found.entry(server).or_default().insert(realm);
+        }
+    }
+    found
+        .into_iter()
+        .filter(|(_, realms)| realms.len() == 1)
+        .filter_map(|(server, realms)| realms.first().map(|realm| (server, *realm)))
+        .collect()
 }
 
 /// `["client"] = "era",` in the saved file; only `meta.client` has that key.
@@ -514,6 +550,23 @@ mod tests {
         assert_eq!(branch_region(BUILD_INFO, "wow_classic_beta_cn").as_deref(), Some("cn"));
         assert_eq!(branch_region(BUILD_INFO, "wow_unknown"), None);
         assert_eq!(branch_region("", "wow_classic_beta"), None);
+    }
+
+    #[test]
+    fn reads_the_realm_ids_from_the_character_list() {
+        let text = "Version: 2\r\n139 6951-0AC0AAD3 1\r\n136 6938-006F623B 1\r\n136 6938-00E9ED6C 2\r\n";
+        assert_eq!(parse_realm_ids(text), BTreeMap::from([(6938, 136), (6951, 139)]));
+        assert!(parse_realm_ids("136 6938 1\nx 6938-00E9ED6C 2\n136 6938-XYZ 1\n136 6938-006F623B\n").is_empty(), "lines of another shape");
+        assert!(parse_realm_ids("136 6938-006F623B 1\n139 6938-00E9ED6C 2\n").is_empty(), "a server under two realm IDs");
+
+        let root = std::env::temp_dir().join(format!("hh-wow-realms-{}", std::process::id()));
+        let game = game(&root, "_classic_forever_", "wowf");
+        saved(&game, "ACCOUNT1", "HeadHunter_DB = {}");
+        let saved_file = game.join("WTF").join("Account").join("ACCOUNT1").join("SavedVariables").join("HeadHunter.lua");
+        assert!(realm_ids(&saved_file).is_empty(), "no character list");
+        fs::write(game.join("WTF").join("Account").join("ACCOUNT1").join("character-list-order.txt"), text).unwrap();
+        assert_eq!(realm_ids(&saved_file), BTreeMap::from([(6938, 136), (6951, 139)]));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

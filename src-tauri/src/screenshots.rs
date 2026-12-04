@@ -251,7 +251,7 @@ mod tests {
     use serde_json::json;
 
     fn ctx() -> Context {
-        Context { client: Some(Client::Era), region: Some("eu".into()), realm_type: "pvp".into(), known_servers: BTreeSet::new(), addon_version: "0.4.3".into() }
+        Context { client: Some(Client::Era), region: Some("eu".into()), realm_type: "pvp".into(), known_servers: BTreeSet::new(), realm_ids: Default::default(), addon_version: "0.4.3".into() }
     }
 
     /// Made-up players only.

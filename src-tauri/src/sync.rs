@@ -205,7 +205,7 @@ impl Engine {
                     .map(|account| {
                         let (characters, error) = match read_db(&account.saved_file) {
                             Ok(db) => {
-                                let context = context(&install, &self.install_settings(&install), Default::default());
+                                let context = context(&install, &self.install_settings(&install), Default::default(), Default::default());
                                 let homes = payload::homes(&db);
                                 let error = homes.iter().find_map(|home| payload::world_keys(&home.db, &context).err()).map(|e| e.to_string());
                                 let characters = homes
@@ -317,7 +317,7 @@ impl Engine {
                         continue;
                     }
                 };
-                let context = context(&install, &install_settings, known_servers.clone());
+                let context = context(&install, &install_settings, known_servers.clone(), installs::realm_ids(&account.saved_file));
                 let sent = self.state.lock().unwrap().sent.clone();
                 let mut uploads = Vec::new();
                 for home in payload::homes(&db) {
@@ -646,13 +646,15 @@ enum DownloadStop {
 
 /// What the saved file cannot say: the region comes from the setting, else from the
 /// game (`SET portal`, else its Battle.net branch); the addon's saved region still wins.
-/// Forever servers the website does not know yet take the install's realm type.
-fn context(install: &Install, settings: &InstallSettings, known_servers: std::collections::BTreeSet<i64>) -> Context {
+/// The install's realm type goes only with Forever characters whose ruleset the addon did
+/// not detect; the realm IDs come from the account's `character-list-order.txt`.
+fn context(install: &Install, settings: &InstallSettings, known_servers: std::collections::BTreeSet<i64>, realm_ids: BTreeMap<i64, i64>) -> Context {
     Context {
         client: install.client,
         region: settings.region.clone().or_else(|| install.game_region.clone()),
         realm_type: settings.realm_type.clone(),
         known_servers,
+        realm_ids,
         addon_version: install.addon_version.clone().unwrap_or_else(|| "unknown".into()),
     }
 }

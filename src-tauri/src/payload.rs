@@ -60,6 +60,11 @@ const SHOT_STATUSES: [&str; 5] = ["taken", "off", "limit", "no_app", "failed"];
 pub const MIN_SERVER: i64 = 1;
 /// Addon schema 2 keeps each home's tables under `homes["forever|4619"]`.
 const HOMES_FIELD: &str = "homes";
+/// The Forever ruleset the addon detected from the game rules (addon HH-177), in the
+/// website's words: on each home and on `meta.player`.
+const RULESET_FIELD: &str = "ruleset";
+/// The website's Forever realm types (`RealmType`), the only rulesets taken from the addon.
+pub const RULESETS: [&str; 5] = ["pvp", "pve", "roleplay", "rppvp", "hardcore"];
 /// The region, in `meta` for the account and, from addon 0.5.1, in each home.
 const REGION_FIELD: &str = "region";
 const META_FIELD: &str = "meta";
@@ -97,6 +102,16 @@ pub enum Client {
     Forever,
 }
 
+/// Where a Forever character's `realm_type` came from (`character.ruleset_source`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RulesetSource {
+    /// The addon's game rules (addon HH-177).
+    Detected,
+    /// The install's setting: the addon could not tell.
+    Setting,
+}
+
 /// What the file does not say but the upload needs.
 #[derive(Debug, Clone)]
 pub struct Context {
@@ -104,10 +119,14 @@ pub struct Context {
     pub client: Option<Client>,
     /// Used when the addon has not saved `meta.region` yet: the setting, else the game's region.
     pub region: Option<String>,
-    /// Forever worlds (pvp, pve, roleplay, hardcore): the addon cannot tell.
+    /// The install's Forever world setting (pvp, pve, roleplay, rppvp, hardcore): sent only
+    /// for a character whose ruleset the addon did not detect (older addons).
     pub realm_type: String,
     /// Forever server numbers the website knows (`forever_servers` of its last download).
     pub known_servers: BTreeSet<i64>,
+    /// The realm ID of each Forever server number, from the account's
+    /// `character-list-order.txt` (`installs::realm_ids`); empty when the file is not there.
+    pub realm_ids: BTreeMap<i64, i64>,
     pub addon_version: String,
 }
 
@@ -167,6 +186,12 @@ pub struct Sent {
     /// website files the character under its server's realm type.
     #[serde(default)]
     pub server: Option<i64>,
+    /// The detected Forever ruleset sent last: a new one is sent even with no new records.
+    #[serde(default)]
+    pub ruleset: Option<String>,
+    /// The Forever realm ID sent last: a new one is sent even with no new records.
+    #[serde(default)]
+    pub realm_id: Option<i64>,
     /// The newest screenshot handled (the addon's `screenshots.shots[].t`): it and every
     /// older one was uploaded, refused by the website or too old.
     #[serde(default)]
@@ -363,6 +388,13 @@ pub struct Character {
     /// Forever server number (the middle part of the character GUID).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server: Option<i64>,
+    /// Forever only: where `realm_type` came from, `detected` (the addon's game rules) or
+    /// `setting` (the install's).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ruleset_source: Option<RulesetSource>,
+    /// Forever only: the realm ID of the character's server from `character-list-order.txt`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realm_id: Option<i64>,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub faction: Option<String>,
@@ -580,6 +612,8 @@ pub struct Home {
 }
 
 /// Every home in the file (addon schema 2); an old flat file is one home without a key.
+/// A home without its own ruleset takes the one on the root `meta.player` when that
+/// character's server is the home's.
 pub fn homes(db: &Value) -> Vec<Home> {
     let Some(homes) = db[HOMES_FIELD].as_object() else {
         return vec![Home { key: None, last: true, db: db.clone() }];
@@ -596,6 +630,12 @@ pub fn homes(db: &Value) -> Vec<Home> {
             }
             if let Some(region) = view.remove(REGION_FIELD).filter(Value::is_string) {
                 meta.insert(REGION_FIELD.into(), region);
+            }
+            let home_server = key.strip_prefix(client_name(Client::Forever)).and_then(|rest| rest.strip_prefix('|')).and_then(|server| server.parse().ok());
+            if view.get(RULESET_FIELD).and_then(ruleset).is_none() {
+                if let Some(detected) = player_ruleset(&db[META_FIELD][PLAYER_FIELD], home_server) {
+                    view.insert(RULESET_FIELD.into(), Value::String(detected));
+                }
             }
             view.insert(META_FIELD.into(), Value::Object(meta));
             view.insert(ZONES_FIELD.into(), db[ZONES_FIELD].clone());
@@ -805,8 +845,15 @@ pub fn build(db: &Value, ctx: &Context, sent: impl Fn(&str) -> Sent) -> Result<V
 
         let new_server = character.server.is_some() && character.server != already.server;
         after.server = character.server.or(already.server);
+        let detected = detected_ruleset(&character);
+        let new_ruleset = detected.is_some() && detected != already.ruleset;
+        after.ruleset = detected.or(already.ruleset.clone());
+        let new_realm_id = character.realm_id.is_some() && character.realm_id != already.realm_id;
+        after.realm_id = character.realm_id.or(already.realm_id);
 
         if !new_server
+            && !new_ruleset
+            && !new_realm_id
             && deaths_out.is_empty()
             && shared_out.is_empty()
             && catches.is_empty()
@@ -857,14 +904,17 @@ pub fn build(db: &Value, ctx: &Context, sent: impl Fn(&str) -> Sent) -> Result<V
 }
 
 /// The world key of every character in the file, as the website's download takes it:
-/// "era|eu|Firemaw", "forever|us|4620" for a server the website knows, else "forever|us|pvp".
+/// "era|eu|Firemaw"; on Forever the ruleset the addon detected ("forever|us|rppvp"), else
+/// "forever|us|4620" for a server the website knows. The game's own rules win over the
+/// website's type for the server, which votes can have got wrong. A Forever character
+/// with neither has no world (the install's setting is no evidence, website WEB-144).
 pub fn world_keys(db: &Value, ctx: &Context) -> Result<BTreeSet<String>, PayloadError> {
     let (client, characters) = characters(db, ctx)?;
     Ok(characters
         .into_values()
         .filter_map(|character| {
             let known = character.server.filter(|s| ctx.known_servers.contains(s)).map(|s| s.to_string());
-            let place = character.realm.or(known).or(character.realm_type)?;
+            let place = character.realm.clone().or_else(|| detected_ruleset(&character)).or(known)?;
             Some(format!("{}|{}|{}", client_name(client), character.region, place))
         })
         .collect())
@@ -929,6 +979,17 @@ fn character(db: &Value, key: &str, is_last: bool, client: Client, region: &str,
             .unwrap_or(Value::Null)
     };
     let race = text(&snapshot["race"]);
+    let server = match client {
+        Client::Forever => int(&snapshot[SERVER_FIELD]).filter(|s| *s >= MIN_SERVER),
+        Client::Era => None,
+    };
+    let (realm_type, ruleset_source) = match client {
+        Client::Forever => match forever_ruleset(db, is_last, server) {
+            Some(detected) => (Some(detected), Some(RulesetSource::Detected)),
+            None => (Some(ctx.realm_type.clone()), Some(RulesetSource::Setting)),
+        },
+        Client::Era => (None, None),
+    };
     Character {
         client,
         region: region.to_string(),
@@ -936,14 +997,10 @@ fn character(db: &Value, key: &str, is_last: bool, client: Client, region: &str,
             Client::Era => text(&snapshot["realm"]).or(realm),
             Client::Forever => None,
         },
-        realm_type: match client {
-            Client::Forever => Some(ctx.realm_type.clone()),
-            Client::Era => None,
-        },
-        server: match client {
-            Client::Forever => int(&snapshot[SERVER_FIELD]).filter(|s| *s >= MIN_SERVER),
-            Client::Era => None,
-        },
+        realm_type,
+        server,
+        ruleset_source,
+        realm_id: server.and_then(|s| ctx.realm_ids.get(&s).copied()),
         name,
         faction: player_faction(&snapshot[FACTION_FIELD], race.as_deref()),
         class: text(&snapshot["class"]).map(|c| c.to_lowercase()),
@@ -957,6 +1014,32 @@ fn character(db: &Value, key: &str, is_last: bool, client: Client, region: &str,
             if is_last { Some(guild) } else { guild.map(Some) }
         },
     }
+}
+
+/// The ruleset the addon detected for a Forever character: its home's, else the one on
+/// `meta.player` when it is that character or plays on the same server.
+fn forever_ruleset(db: &Value, is_last: bool, server: Option<i64>) -> Option<String> {
+    let player = &db[META_FIELD][PLAYER_FIELD];
+    ruleset(&db[RULESET_FIELD])
+        .or_else(|| player_ruleset(player, server))
+        .or_else(|| if is_last { ruleset(&player[RULESET_FIELD]) } else { None })
+}
+
+/// The ruleset on a `meta.player` for a character on `server`: every character of one
+/// server shares its world, so only when the player's server is that one.
+fn player_ruleset(player: &Value, server: Option<i64>) -> Option<String> {
+    let same_server = server.is_some() && server == int(&player[SERVER_FIELD]);
+    if same_server { ruleset(&player[RULESET_FIELD]) } else { None }
+}
+
+/// One of the website's realm types; anything else is no ruleset.
+fn ruleset(value: &Value) -> Option<String> {
+    text(value).filter(|r| RULESETS.contains(&r.as_str()))
+}
+
+/// The character's realm type when the addon detected it, not the install's setting.
+fn detected_ruleset(character: &Character) -> Option<String> {
+    character.realm_type.clone().filter(|_| character.ruleset_source == Some(RulesetSource::Detected))
 }
 
 /// The account's own deaths (the `deaths` list), without demo or simulated ones and
@@ -1546,7 +1629,7 @@ mod tests {
     use serde_json::json;
 
     fn ctx(client: Client) -> Context {
-        Context { client: Some(client), region: Some("us".into()), realm_type: "pvp".into(), known_servers: BTreeSet::new(), addon_version: "0.1.4".into() }
+        Context { client: Some(client), region: Some("us".into()), realm_type: "pvp".into(), known_servers: BTreeSet::new(), realm_ids: BTreeMap::new(), addon_version: "0.1.4".into() }
     }
 
     /// Made-up players only (never the author's characters).
@@ -1847,10 +1930,13 @@ mod tests {
         let era = world_keys(&era_db(), &ctx(Client::Era)).unwrap();
         assert_eq!(era.into_iter().collect::<Vec<_>>(), vec!["era|eu|Firemaw".to_string()], "both characters live on Firemaw");
 
-        let forever = json!({ "meta": { "client": "forever", "player": { "key": "Tess Rider" } } });
+        let mut forever = json!({ "meta": { "client": "forever", "player": { "key": "Tess Rider" } } });
         let context = Context { realm_type: "hardcore".into(), ..ctx(Client::Forever) };
+        assert!(world_keys(&forever, &context).unwrap().is_empty(), "the install's realm type is no world");
+
+        forever["meta"]["player"]["ruleset"] = json!("rppvp");
         let keys = world_keys(&forever, &context).unwrap();
-        assert_eq!(keys.into_iter().collect::<Vec<_>>(), vec!["forever|us|hardcore".to_string()], "Forever takes the install's realm type");
+        assert_eq!(keys.into_iter().collect::<Vec<_>>(), vec!["forever|us|rppvp".to_string()], "Forever takes the detected ruleset");
     }
 
     fn forever_db() -> Value {
@@ -2048,6 +2134,7 @@ mod tests {
         let tess = &by_key(&uploads, "Tess Rider").payload.character;
         assert_eq!(tess.server, Some(4620), "the last player's server from meta.player");
         assert_eq!(tess.realm_type.as_deref(), Some("pvp"), "the realm type is still sent");
+        assert_eq!(tess.ruleset_source, Some(RulesetSource::Setting), "from the install, the addon detected none");
         assert_eq!(by_key(&uploads, "Mira Vale").payload.character.server, Some(4621), "from the newest own death");
 
         let mut db = forever_db();
@@ -2070,17 +2157,113 @@ mod tests {
 
         let context = Context { known_servers: BTreeSet::from([4620]), ..ctx(Client::Forever) };
         let keys: Vec<String> = world_keys(&forever_db(), &context).unwrap().into_iter().collect();
-        assert_eq!(keys, vec!["forever|us|4620".to_string(), "forever|us|pvp".to_string()], "an unknown server takes the realm type");
+        assert_eq!(keys, vec!["forever|us|4620".to_string()], "an unknown server without a detected ruleset has no world");
 
+        let mut db = forever_db();
+        db["meta"]["player"]["ruleset"] = json!("rppvp");
+        let keys: Vec<String> = world_keys(&db, &context).unwrap().into_iter().collect();
+        assert_eq!(keys, vec!["forever|us|rppvp".to_string()], "the detected ruleset wins over a known server; another unknown server's character has none");
+
+        let both = Context { known_servers: BTreeSet::from([4620, 4621]), ..context.clone() };
+        let keys: Vec<String> = world_keys(&db, &both).unwrap().into_iter().collect();
+        assert_eq!(
+            keys,
+            vec!["forever|us|4621".to_string(), "forever|us|rppvp".to_string()],
+            "server 4620 is known (the website may have it as pvp) but the game says rppvp; 4621 has no detected ruleset"
+        );
+
+        let context = Context { known_servers: BTreeSet::new(), ..context };
+        let keys: Vec<String> = world_keys(&db, &context).unwrap().into_iter().collect();
+        assert_eq!(keys, vec!["forever|us|rppvp".to_string()], "an unknown server takes the detected ruleset");
+
+        let context = Context { known_servers: BTreeSet::from([4620]), ..context };
         let no_server = json!({ "meta": { "client": "forever", "player": { "key": "Tess Rider" } } });
-        let keys: Vec<String> = world_keys(&no_server, &context).unwrap().into_iter().collect();
-        assert_eq!(keys, vec!["forever|us|pvp".to_string()], "no server takes the realm type");
+        assert!(world_keys(&no_server, &context).unwrap().is_empty(), "no server and no detected ruleset: no world");
 
         let mut era = era_db();
         era["meta"]["player"]["server"] = json!(4620);
         let context = Context { known_servers: BTreeSet::from([4620]), ..ctx(Client::Era) };
         let keys: Vec<String> = world_keys(&era, &context).unwrap().into_iter().collect();
         assert_eq!(keys, vec!["era|eu|Firemaw".to_string()], "Era keeps the realm");
+    }
+
+    #[test]
+    fn forever_sends_the_detected_ruleset_before_the_setting() {
+        let mut db = forever_db();
+        db["meta"]["player"]["ruleset"] = json!("rppvp");
+        db["deaths"].as_array_mut().unwrap().push(json!(
+            { "id": "Lia Moss:300", "t": 300, "victim": { "key": "Lia Moss", "level": 9, "server": 4620 },
+              "killer": { "key": "Grim Tusk", "level": 12 }, "confidence": "exact", "classification": "normal" }
+        ));
+        let uploads = build(&db, &ctx(Client::Forever), |_| Sent::default()).unwrap();
+        let json = serde_json::to_value(&by_key(&uploads, "Tess Rider").payload).unwrap();
+        assert_eq!(json["character"]["realm_type"], "rppvp");
+        assert_eq!(json["character"]["ruleset_source"], "detected");
+        assert_eq!(by_key(&uploads, "Tess Rider").sent_after.ruleset.as_deref(), Some("rppvp"));
+        let lia = &by_key(&uploads, "Lia Moss").payload.character;
+        assert_eq!((lia.realm_type.as_deref(), lia.ruleset_source), (Some("rppvp"), Some(RulesetSource::Detected)), "same server as the last player");
+        let mira = &by_key(&uploads, "Mira Vale").payload.character;
+        assert_eq!((mira.realm_type.as_deref(), mira.ruleset_source), (Some("pvp"), Some(RulesetSource::Setting)), "another server: the setting");
+
+        db["meta"]["player"]["ruleset"] = json!("rp");
+        let uploads = build(&db, &ctx(Client::Forever), |_| Sent::default()).unwrap();
+        let tess = &by_key(&uploads, "Tess Rider").payload.character;
+        assert_eq!((tess.realm_type.as_deref(), tess.ruleset_source), (Some("pvp"), Some(RulesetSource::Setting)), "not a website realm type");
+
+        let uploads = build(&era_db(), &ctx(Client::Era), |_| Sent::default()).unwrap();
+        let json = serde_json::to_value(&by_key(&uploads, "Tessa-Firemaw").payload).unwrap();
+        assert!(json["character"].get("ruleset_source").is_none() && json["character"].get("realm_id").is_none(), "Era unchanged");
+    }
+
+    #[test]
+    fn each_home_takes_its_own_ruleset() {
+        let mut db = homes_db();
+        db["homes"]["forever|4619"]["ruleset"] = json!("pvp");
+        db["meta"]["player"]["ruleset"] = json!("rppvp");
+        let uploads = build_homes(&db, &ctx(Client::Forever));
+        let grim = &uploads.iter().find(|(_, u)| u.key == "Grim Pvp").unwrap().1.payload.character;
+        assert_eq!((grim.realm_type.as_deref(), grim.ruleset_source), (Some("pvp"), Some(RulesetSource::Detected)));
+        let nib = &uploads.iter().find(|(_, u)| u.key == "Nib Sprocket").unwrap().1.payload.character;
+        assert_eq!(nib.realm_type.as_deref(), Some("rppvp"), "the root player's ruleset goes to its own home");
+
+        db["homes"]["forever|4619"]["ruleset"] = Value::Null;
+        let uploads = build_homes(&db, &ctx(Client::Forever));
+        let grim = &uploads.iter().find(|(_, u)| u.key == "Grim Pvp").unwrap().1.payload.character;
+        assert_eq!(grim.ruleset_source, Some(RulesetSource::Setting), "not the root player's ruleset: another server");
+    }
+
+    #[test]
+    fn forever_sends_the_realm_id_of_its_server() {
+        let context = Context { realm_ids: BTreeMap::from([(4620, 139)]), ..ctx(Client::Forever) };
+        let uploads = build(&forever_db(), &context, |_| Sent::default()).unwrap();
+        let json = serde_json::to_value(&by_key(&uploads, "Tess Rider").payload).unwrap();
+        assert_eq!(json["character"]["realm_id"], 139);
+        assert_eq!(by_key(&uploads, "Tess Rider").sent_after.realm_id, Some(139));
+        let json = serde_json::to_value(&by_key(&uploads, "Mira Vale").payload).unwrap();
+        assert!(json["character"].get("realm_id").is_none(), "a server not in the file has no realm ID");
+    }
+
+    #[test]
+    fn a_new_ruleset_or_realm_id_is_sent_once_even_without_records() {
+        let mut db = json!({ "meta": { "client": "forever", "player": { "key": "Nib Sprocket", "level": 1, "server": 4620, "ruleset": "rppvp" } } });
+        let context = Context { realm_ids: BTreeMap::from([(4620, 139)]), ..ctx(Client::Forever) };
+        let sent = Sent { server: Some(4620), ruleset: Some("rppvp".into()), realm_id: Some(139), ..Sent::default() };
+        assert!(build(&db, &context, |_| sent.clone()).unwrap().is_empty(), "nothing new");
+
+        let old = Sent { server: Some(4620), ..Sent::default() };
+        let uploads = build(&db, &context, |_| old.clone()).unwrap();
+        assert_eq!(uploads.len(), 1, "the first sync with a ruleset and a realm ID sends the character");
+        assert_eq!((uploads[0].sent_after.ruleset.as_deref(), uploads[0].sent_after.realm_id), (Some("rppvp"), Some(139)));
+
+        let other_realm = Context { realm_ids: BTreeMap::from([(4620, 136)]), ..context.clone() };
+        assert_eq!(build(&db, &other_realm, |_| sent.clone()).unwrap().len(), 1, "another realm ID: sent again");
+
+        db["meta"]["player"]["ruleset"] = json!("pvp");
+        assert_eq!(build(&db, &context, |_| sent.clone()).unwrap().len(), 1, "another ruleset: sent again");
+
+        db["meta"]["player"].as_object_mut().unwrap().remove("ruleset");
+        let no_ids = Context { realm_ids: BTreeMap::new(), ..context };
+        assert!(build(&db, &no_ids, |_| sent.clone()).unwrap().is_empty(), "nothing known any more is nothing new");
     }
 
     #[test]

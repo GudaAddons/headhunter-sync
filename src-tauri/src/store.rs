@@ -59,7 +59,8 @@ pub struct InstallSettings {
     pub enabled: bool,
     /// Used until the addon saves its region (addon 0.1.3+ does).
     pub region: Option<String>,
-    /// Forever only: pvp, pve, roleplay or hardcore.
+    /// Forever only: pvp, pve, roleplay, rppvp or hardcore; used only for characters whose
+    /// ruleset the addon cannot tell (addons before HH-177).
     pub realm_type: String,
 }
 

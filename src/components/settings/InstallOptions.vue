@@ -33,6 +33,7 @@ const realmTypes = computed(() => [
     { value: 'pvp', label: trans('PvP') },
     { value: 'pve', label: trans('PvE') },
     { value: 'roleplay', label: trans('Roleplay') },
+    { value: 'rppvp', label: trans('RP-PvP') },
     { value: 'hardcore', label: trans('Hardcore') },
 ]);
 
@@ -102,6 +103,9 @@ const realmType = computed({
                         </SelectItem>
                     </SelectContent>
                 </Select>
+                <span class="text-xs text-muted-foreground">
+                    {{ $t('Only used when the addon cannot tell the world') }}
+                </span>
             </div>
         </div>
     </article>
