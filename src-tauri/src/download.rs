@@ -7,7 +7,7 @@
 //! Gangs (WEB-118) come as they are: `worlds.<key>.gangs` for WoW Forever worlds and
 //! each character's `gang_results`, what came of its gang actions.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -75,16 +75,20 @@ pub fn write(game: &Path, data: &Value) -> Result<bool, String> {
     Ok(true)
 }
 
-/// The Forever server numbers the website knew at the last download (`forever_servers`
-/// in Data.lua); empty before the first download.
-pub fn known_servers(game: &Path) -> BTreeSet<i64> {
+/// The Forever server numbers the website knew at the last download, with its realm type
+/// for each (`forever_servers` in Data.lua); empty before the first download.
+pub fn known_servers(game: &Path) -> BTreeMap<i64, String> {
     data_dir(game)
         .and_then(|dir| fs::read_to_string(dir.join(DATA_FILE)).ok())
         .and_then(|text| lua::read_variable(&text, VARIABLE).ok())
         .and_then(|data| {
-            data[FOREVER_SERVERS]
-                .as_object()
-                .map(|servers| servers.keys().filter_map(|k| k.parse().ok()).filter(|s: &i64| *s >= payload::MIN_SERVER).collect())
+            data[FOREVER_SERVERS].as_object().map(|servers| {
+                servers
+                    .iter()
+                    .filter_map(|(number, realm_type)| Some((number.parse::<i64>().ok()?, realm_type.as_str()?.to_string())))
+                    .filter(|(number, realm_type)| *number >= payload::MIN_SERVER && payload::RULESETS.contains(&realm_type.as_str()))
+                    .collect()
+            })
         })
         .unwrap_or_default()
 }
@@ -147,9 +151,9 @@ mod tests {
         assert!(known_servers(&game).is_empty(), "no data file yet");
 
         let mut data = site_data();
-        data["forever_servers"] = json!({ "4619": "pvp", "4620": "pve", "x": "pvp" });
+        data["forever_servers"] = json!({ "4619": "pvp", "4620": "pve", "4621": "moon", "x": "pvp" });
         write(&game, &data).unwrap();
-        assert_eq!(known_servers(&game), BTreeSet::from([4619, 4620]));
+        assert_eq!(known_servers(&game), BTreeMap::from([(4619, "pvp".to_string()), (4620, "pve".to_string())]));
 
         write(&game, &site_data()).unwrap();
         assert!(known_servers(&game).is_empty(), "an answer without servers");

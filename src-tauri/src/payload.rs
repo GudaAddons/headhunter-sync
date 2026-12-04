@@ -110,6 +110,9 @@ pub enum RulesetSource {
     Detected,
     /// The install's setting: the addon could not tell.
     Setting,
+    /// "From the game" and the addon could not tell: the website's own type for the
+    /// server sent back, which is no vote (website WEB-144).
+    Website,
 }
 
 /// What the file does not say but the upload needs.
@@ -119,11 +122,12 @@ pub struct Context {
     pub client: Option<Client>,
     /// Used when the addon has not saved `meta.region` yet: the setting, else the game's region.
     pub region: Option<String>,
-    /// The install's Forever world setting (pvp, pve, roleplay, rppvp, hardcore): sent only
-    /// for a character whose ruleset the addon did not detect (older addons).
-    pub realm_type: String,
-    /// Forever server numbers the website knows (`forever_servers` of its last download).
-    pub known_servers: BTreeSet<i64>,
+    /// The install's Forever world setting (pvp, pve, roleplay, rppvp, hardcore), None for
+    /// "From the game": used only for a character whose ruleset the addon did not detect.
+    pub world: Option<String>,
+    /// Forever server numbers the website knows, with its realm type for each
+    /// (`forever_servers` of its last download).
+    pub known_servers: BTreeMap<i64, String>,
     /// The realm ID of each Forever server number, from the account's
     /// `character-list-order.txt` (`installs::realm_ids`); empty when the file is not there.
     pub realm_ids: BTreeMap<i64, i64>,
@@ -913,7 +917,7 @@ pub fn world_keys(db: &Value, ctx: &Context) -> Result<BTreeSet<String>, Payload
     Ok(characters
         .into_values()
         .filter_map(|character| {
-            let known = character.server.filter(|s| ctx.known_servers.contains(s)).map(|s| s.to_string());
+            let known = character.server.filter(|s| ctx.known_servers.contains_key(s)).map(|s| s.to_string());
             let place = character.realm.clone().or_else(|| detected_ruleset(&character)).or(known)?;
             Some(format!("{}|{}|{}", client_name(client), character.region, place))
         })
@@ -984,10 +988,10 @@ fn character(db: &Value, key: &str, is_last: bool, client: Client, region: &str,
         Client::Era => None,
     };
     let (realm_type, ruleset_source) = match client {
-        Client::Forever => match forever_ruleset(db, is_last, server) {
-            Some(detected) => (Some(detected), Some(RulesetSource::Detected)),
-            None => (Some(ctx.realm_type.clone()), Some(RulesetSource::Setting)),
-        },
+        Client::Forever => {
+            let (realm_type, source) = forever_realm_type(db, is_last, server, ctx);
+            (Some(realm_type), Some(source))
+        }
         Client::Era => (None, None),
     };
     Character {
@@ -1013,6 +1017,22 @@ fn character(db: &Value, key: &str, is_last: bool, client: Client, region: &str,
             let guild = text(&snapshot["guild"]).map(|g| g.chars().take(64).collect());
             if is_last { Some(guild) } else { guild.map(Some) }
         },
+    }
+}
+
+/// A Forever character's realm type: the one the addon detected, else the install's
+/// world, else ("From the game") the website's own type for the server, sent back as no
+/// vote; a server the website does not know yet gets the old default, PvP, as a setting.
+fn forever_realm_type(db: &Value, is_last: bool, server: Option<i64>, ctx: &Context) -> (String, RulesetSource) {
+    if let Some(detected) = forever_ruleset(db, is_last, server) {
+        return (detected, RulesetSource::Detected);
+    }
+    if let Some(world) = &ctx.world {
+        return (world.clone(), RulesetSource::Setting);
+    }
+    match server.and_then(|s| ctx.known_servers.get(&s)) {
+        Some(website) => (website.clone(), RulesetSource::Website),
+        None => ("pvp".into(), RulesetSource::Setting),
     }
 }
 
@@ -1629,7 +1649,12 @@ mod tests {
     use serde_json::json;
 
     fn ctx(client: Client) -> Context {
-        Context { client: Some(client), region: Some("us".into()), realm_type: "pvp".into(), known_servers: BTreeSet::new(), realm_ids: BTreeMap::new(), addon_version: "0.1.4".into() }
+        Context { client: Some(client), region: Some("us".into()), world: Some("pvp".into()), known_servers: BTreeMap::new(), realm_ids: BTreeMap::new(), addon_version: "0.1.4".into() }
+    }
+
+    /// Servers the website knows, all PvP.
+    fn known(numbers: &[i64]) -> BTreeMap<i64, String> {
+        numbers.iter().map(|number| (*number, "pvp".to_string())).collect()
     }
 
     /// Made-up players only (never the author's characters).
@@ -1931,7 +1956,7 @@ mod tests {
         assert_eq!(era.into_iter().collect::<Vec<_>>(), vec!["era|eu|Firemaw".to_string()], "both characters live on Firemaw");
 
         let mut forever = json!({ "meta": { "client": "forever", "player": { "key": "Tess Rider" } } });
-        let context = Context { realm_type: "hardcore".into(), ..ctx(Client::Forever) };
+        let context = Context { world: Some("hardcore".into()), ..ctx(Client::Forever) };
         assert!(world_keys(&forever, &context).unwrap().is_empty(), "the install's realm type is no world");
 
         forever["meta"]["player"]["ruleset"] = json!("rppvp");
@@ -2107,7 +2132,7 @@ mod tests {
 
     #[test]
     fn world_keys_come_from_every_home() {
-        let context = Context { known_servers: BTreeSet::from([4619, 4620]), ..ctx(Client::Forever) };
+        let context = Context { known_servers: known(&[4619, 4620]), ..ctx(Client::Forever) };
         let keys: BTreeSet<String> = homes(&homes_db()).iter().flat_map(|home| world_keys(&home.db, &context).unwrap()).collect();
         assert_eq!(keys.into_iter().collect::<Vec<_>>(), vec!["forever|us|4619".to_string(), "forever|us|4620".to_string()]);
 
@@ -2150,12 +2175,35 @@ mod tests {
     }
 
     #[test]
+    fn from_the_game_sends_the_websites_type_back_as_no_vote() {
+        let context = Context { world: None, known_servers: BTreeMap::from([(4620, "rppvp".to_string())]), ..ctx(Client::Forever) };
+        let uploads = build(&forever_db(), &context, |_| Sent::default()).unwrap();
+        let tess = &by_key(&uploads, "Tess Rider").payload.character;
+        assert_eq!((tess.realm_type.as_deref(), tess.ruleset_source), (Some("rppvp"), Some(RulesetSource::Website)), "a server the website knows");
+        let mira = &by_key(&uploads, "Mira Vale").payload.character;
+        assert_eq!((mira.realm_type.as_deref(), mira.ruleset_source), (Some("pvp"), Some(RulesetSource::Setting)), "one it does not know yet");
+        let json = serde_json::to_value(&by_key(&uploads, "Tess Rider").payload).unwrap();
+        assert_eq!(json["character"]["ruleset_source"], "website");
+
+        let chosen = Context { world: Some("roleplay".into()), ..context.clone() };
+        let uploads = build(&forever_db(), &chosen, |_| Sent::default()).unwrap();
+        let tess = &by_key(&uploads, "Tess Rider").payload.character;
+        assert_eq!((tess.realm_type.as_deref(), tess.ruleset_source), (Some("roleplay"), Some(RulesetSource::Setting)), "a chosen world wins over the website's");
+
+        let mut db = forever_db();
+        db["meta"]["player"]["ruleset"] = json!("pve");
+        let uploads = build(&db, &context, |_| Sent::default()).unwrap();
+        let tess = &by_key(&uploads, "Tess Rider").payload.character;
+        assert_eq!((tess.realm_type.as_deref(), tess.ruleset_source), (Some("pve"), Some(RulesetSource::Detected)), "the game wins over both");
+    }
+
+    #[test]
     fn forever_world_keys_use_the_servers_the_website_knows() {
-        let context = Context { known_servers: BTreeSet::from([4620, 4621]), ..ctx(Client::Forever) };
+        let context = Context { known_servers: known(&[4620, 4621]), ..ctx(Client::Forever) };
         let keys: Vec<String> = world_keys(&forever_db(), &context).unwrap().into_iter().collect();
         assert_eq!(keys, vec!["forever|us|4620".to_string(), "forever|us|4621".to_string()]);
 
-        let context = Context { known_servers: BTreeSet::from([4620]), ..ctx(Client::Forever) };
+        let context = Context { known_servers: known(&[4620]), ..ctx(Client::Forever) };
         let keys: Vec<String> = world_keys(&forever_db(), &context).unwrap().into_iter().collect();
         assert_eq!(keys, vec!["forever|us|4620".to_string()], "an unknown server without a detected ruleset has no world");
 
@@ -2164,7 +2212,7 @@ mod tests {
         let keys: Vec<String> = world_keys(&db, &context).unwrap().into_iter().collect();
         assert_eq!(keys, vec!["forever|us|rppvp".to_string()], "the detected ruleset wins over a known server; another unknown server's character has none");
 
-        let both = Context { known_servers: BTreeSet::from([4620, 4621]), ..context.clone() };
+        let both = Context { known_servers: known(&[4620, 4621]), ..context.clone() };
         let keys: Vec<String> = world_keys(&db, &both).unwrap().into_iter().collect();
         assert_eq!(
             keys,
@@ -2172,17 +2220,17 @@ mod tests {
             "server 4620 is known (the website may have it as pvp) but the game says rppvp; 4621 has no detected ruleset"
         );
 
-        let context = Context { known_servers: BTreeSet::new(), ..context };
+        let context = Context { known_servers: BTreeMap::new(), ..context };
         let keys: Vec<String> = world_keys(&db, &context).unwrap().into_iter().collect();
         assert_eq!(keys, vec!["forever|us|rppvp".to_string()], "an unknown server takes the detected ruleset");
 
-        let context = Context { known_servers: BTreeSet::from([4620]), ..context };
+        let context = Context { known_servers: known(&[4620]), ..context };
         let no_server = json!({ "meta": { "client": "forever", "player": { "key": "Tess Rider" } } });
         assert!(world_keys(&no_server, &context).unwrap().is_empty(), "no server and no detected ruleset: no world");
 
         let mut era = era_db();
         era["meta"]["player"]["server"] = json!(4620);
-        let context = Context { known_servers: BTreeSet::from([4620]), ..ctx(Client::Era) };
+        let context = Context { known_servers: known(&[4620]), ..ctx(Client::Era) };
         let keys: Vec<String> = world_keys(&era, &context).unwrap().into_iter().collect();
         assert_eq!(keys, vec!["era|eu|Firemaw".to_string()], "Era keeps the realm");
     }

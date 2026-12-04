@@ -23,7 +23,7 @@ export type SyncResult = {
 export type InstallSettings = {
     enabled: boolean;
     region: string | null;
-    realm_type: string;
+    world: string | null;
 };
 
 export type CharacterStatus = {

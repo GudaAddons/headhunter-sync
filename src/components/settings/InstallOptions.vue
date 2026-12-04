@@ -44,10 +44,10 @@ const region = computed({
     },
 });
 
-const realmType = computed({
-    get: () => options.value.realm_type,
+const world = computed({
+    get: () => options.value.world ?? AUTO,
     set: (value: string) => {
-        options.value = { ...options.value, realm_type: value };
+        options.value = { ...options.value, world: value === AUTO ? null : value };
     },
 });
 </script>
@@ -89,11 +89,14 @@ const realmType = computed({
             </div>
             <div v-if="install.client === 'forever'" class="grid gap-1">
                 <span class="text-xs text-muted-foreground">{{ $t('World') }}</span>
-                <Select v-model="realmType" :disabled="!options.enabled">
+                <Select v-model="world" :disabled="!options.enabled">
                     <SelectTrigger class="w-full bg-card/85" :aria-label="$t('World')">
                         <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
+                        <SelectItem :value="AUTO">
+                            {{ $t('From the game') }}
+                        </SelectItem>
                         <SelectItem
                             v-for="option in realmTypes"
                             :key="option.value"

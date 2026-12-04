@@ -646,13 +646,13 @@ enum DownloadStop {
 
 /// What the saved file cannot say: the region comes from the setting, else from the
 /// game (`SET portal`, else its Battle.net branch); the addon's saved region still wins.
-/// The install's realm type goes only with Forever characters whose ruleset the addon did
-/// not detect; the realm IDs come from the account's `character-list-order.txt`.
-fn context(install: &Install, settings: &InstallSettings, known_servers: std::collections::BTreeSet<i64>, realm_ids: BTreeMap<i64, i64>) -> Context {
+/// The install's world goes only with Forever characters whose ruleset the addon did not
+/// detect; the realm IDs come from the account's `character-list-order.txt`.
+fn context(install: &Install, settings: &InstallSettings, known_servers: BTreeMap<i64, String>, realm_ids: BTreeMap<i64, i64>) -> Context {
     Context {
         client: install.client,
         region: settings.region.clone().or_else(|| install.game_region.clone()),
-        realm_type: settings.realm_type.clone(),
+        world: settings.world.clone(),
         known_servers,
         realm_ids,
         addon_version: install.addon_version.clone().unwrap_or_else(|| "unknown".into()),

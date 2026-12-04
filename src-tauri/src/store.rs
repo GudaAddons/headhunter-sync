@@ -54,19 +54,41 @@ impl Default for Settings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
+#[serde(from = "StoredInstallSettings")]
 pub struct InstallSettings {
     pub enabled: bool,
     /// Used until the addon saves its region (addon 0.1.3+ does).
     pub region: Option<String>,
-    /// Forever only: pvp, pve, roleplay, rppvp or hardcore; used only for characters whose
-    /// ruleset the addon cannot tell (addons before HH-177).
-    pub realm_type: String,
+    /// Forever only: pvp, pve, roleplay, rppvp or hardcore, for the characters whose ruleset
+    /// the addon cannot tell (addons before HH-177); None ("From the game", the default):
+    /// the website's own type for the server is sent back, which is no vote.
+    pub world: Option<String>,
 }
 
 impl Default for InstallSettings {
     fn default() -> Self {
-        Self { enabled: true, region: None, realm_type: "pvp".into() }
+        Self { enabled: true, region: None, world: None }
+    }
+}
+
+/// The install settings as stored; before 1.0.9 the world was `realm_type`, "pvp" unless
+/// the player chose another, so a stored "pvp" becomes "From the game" and any other stays.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StoredInstallSettings {
+    enabled: Option<bool>,
+    region: Option<String>,
+    world: Option<String>,
+    realm_type: Option<String>,
+}
+
+impl From<StoredInstallSettings> for InstallSettings {
+    fn from(stored: StoredInstallSettings) -> Self {
+        Self {
+            enabled: stored.enabled.unwrap_or(true),
+            region: stored.region,
+            world: stored.world.or(stored.realm_type.filter(|realm_type| realm_type != "pvp")),
+        }
     }
 }
 
@@ -163,7 +185,7 @@ mod tests {
 
         let mut settings = Settings::default();
         settings.interval_minutes = 15;
-        settings.installs.insert("G:/WoW/_classic_forever_".into(), InstallSettings { realm_type: "hardcore".into(), ..Default::default() });
+        settings.installs.insert("G:/WoW/_classic_forever_".into(), InstallSettings { world: Some("hardcore".into()), ..Default::default() });
         save(&path, &settings).unwrap();
         assert_eq!(load::<Settings>(&path), settings);
 
@@ -172,6 +194,18 @@ mod tests {
         assert_eq!(partial.interval_minutes, 30);
         assert!(partial.sync_on_change, "missing fields take their defaults");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_old_pvp_world_becomes_from_the_game_and_another_stays() {
+        let old: Settings = serde_json::from_str(r#"{ "installs": {
+            "a": { "enabled": true, "region": "eu", "realm_type": "pvp" },
+            "b": { "enabled": false, "region": null, "realm_type": "roleplay" },
+            "c": { "enabled": true, "region": null, "world": "pvp" }
+        } }"#).unwrap();
+        assert_eq!(old.installs["a"], InstallSettings { enabled: true, region: Some("eu".into()), world: None });
+        assert_eq!(old.installs["b"], InstallSettings { enabled: false, region: None, world: Some("roleplay".into()) });
+        assert_eq!(old.installs["c"].world.as_deref(), Some("pvp"), "a PvP chosen from 1.0.9 on stays");
     }
 
     #[test]

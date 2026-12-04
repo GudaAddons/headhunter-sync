@@ -247,11 +247,10 @@ pub fn delete_uploaded(path: &Path, uploaded: &[String], enabled: bool) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
     use serde_json::json;
 
     fn ctx() -> Context {
-        Context { client: Some(Client::Era), region: Some("eu".into()), realm_type: "pvp".into(), known_servers: BTreeSet::new(), realm_ids: Default::default(), addon_version: "0.4.3".into() }
+        Context { client: Some(Client::Era), region: Some("eu".into()), world: Some("pvp".into()), known_servers: Default::default(), realm_ids: Default::default(), addon_version: "0.4.3".into() }
     }
 
     /// Made-up players only.
