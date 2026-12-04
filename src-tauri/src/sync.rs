@@ -88,6 +88,10 @@ pub struct CharacterStatus {
     pub key: String,
     /// "forever|4619"; `None` for an old flat file.
     pub home: Option<String>,
+    /// Forever: the home's server and the ruleset the addon detected for it, so two
+    /// characters of one name in two worlds can be told apart.
+    pub server: Option<i64>,
+    pub ruleset: Option<String>,
     pub last_played: bool,
     pub result: Option<SyncResult>,
 }
@@ -217,6 +221,8 @@ impl Engine {
                                                 .get(&store::state_key(&path, &account.name, home.key.as_deref(), &key))
                                                 .cloned(),
                                             home: home.key.clone(),
+                                            server: home.server(),
+                                            ruleset: home.ruleset(),
                                             key,
                                             last_played: last_played && home.last,
                                         })

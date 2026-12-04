@@ -71,7 +71,7 @@ impl Default for InstallSettings {
     }
 }
 
-/// The install settings as stored; before 1.0.9 the world was `realm_type`, "pvp" unless
+/// The install settings as stored; before 1.1.0 the world was `realm_type`, "pvp" unless
 /// the player chose another, so a stored "pvp" becomes "From the game" and any other stays.
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -205,7 +205,7 @@ mod tests {
         } }"#).unwrap();
         assert_eq!(old.installs["a"], InstallSettings { enabled: true, region: Some("eu".into()), world: None });
         assert_eq!(old.installs["b"], InstallSettings { enabled: false, region: None, world: Some("roleplay".into()) });
-        assert_eq!(old.installs["c"].world.as_deref(), Some("pvp"), "a PvP chosen from 1.0.9 on stays");
+        assert_eq!(old.installs["c"].world.as_deref(), Some("pvp"), "a PvP chosen from 1.1.0 on stays");
     }
 
     #[test]

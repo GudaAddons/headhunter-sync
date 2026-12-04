@@ -49,6 +49,30 @@ export function clientLabel(client: Client | null): string {
     return trans('WoW Forever');
 }
 
+/** The website's WoW Forever realm types, in the order they are offered */
+export const REALM_TYPES = ['pvp', 'pve', 'roleplay', 'rppvp', 'hardcore'] as const;
+
+export function realmTypeLabel(realmType: string): string {
+    const labels: Record<string, () => string> = {
+        pvp: () => trans('PvP'),
+        pve: () => trans('PvE'),
+        roleplay: () => trans('Roleplay'),
+        rppvp: () => trans('RP-PvP'),
+        hardcore: () => trans('Hardcore'),
+    };
+
+    return labels[realmType]?.() ?? realmType;
+}
+
+/** A WoW Forever character's world: the ruleset the addon detected, else its server */
+export function foreverWorld(ruleset: string | null, server: number | null): string | null {
+    if (ruleset) {
+        return realmTypeLabel(ruleset);
+    }
+
+    return server ? trans('Server :number', { number: server }) : null;
+}
+
 /** The last folder of a path, e.g. "_classic_era_" */
 export function folderName(path: string): string {
     return path.split(/[\\/]/).filter(Boolean).pop() ?? path;

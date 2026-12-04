@@ -286,8 +286,10 @@ fn addon_version(game: &Path) -> Option<String> {
     version_from_toc(&addon_toc(game)?)
 }
 
+/// The addon's version; "dev" for a copy straight from its repository, whose toc still has
+/// the packager's `@project-version@` (the addon says "dev" too, Core/Init.lua).
 pub fn version_from_toc(toc: &str) -> Option<String> {
-    toc_field(toc, "Version").map(|v| v.chars().take(16).collect())
+    toc_field(toc, "Version").map(|v| if v.contains('@') { "dev".to_string() } else { v.chars().take(16).collect() })
 }
 
 /// `SET portal "EU"` in Config.wtf as the website's region; test and PTR portals say nothing.
@@ -447,6 +449,7 @@ mod tests {
         assert_eq!(installs[1].game_region.as_deref(), Some("us"), "the test portal says nothing, the branch does");
         assert_eq!(installs[1].addon_version.as_deref(), Some("0.3.8"));
         assert!(installs[1].accounts.is_empty(), "addon installed, no data yet");
+        assert_eq!(version_from_toc("## Version: @project-version@\n").as_deref(), Some("dev"), "a copy from the repository");
 
         assert_eq!(installs[2].client, Some(Client::Forever));
         assert_eq!(installs[2].accounts.len(), 1, "only accounts that have HeadHunter data");

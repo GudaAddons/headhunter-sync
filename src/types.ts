@@ -29,6 +29,8 @@ export type InstallSettings = {
 export type CharacterStatus = {
     key: string;
     home: string | null;
+    server: number | null;
+    ruleset: string | null;
     last_played: boolean;
     result: SyncResult | null;
 };

@@ -9,7 +9,7 @@ import {
     SelectTrigger,
     SelectValue,
 } from '@/components/ui/select';
-import { clientLabel, folderName } from '@/lib/format';
+import { REALM_TYPES, clientLabel, folderName, realmTypeLabel } from '@/lib/format';
 import { trans } from '@/lib/i18n';
 import type { InstallSettings, InstallStatus } from '@/types';
 
@@ -29,13 +29,9 @@ const regions = computed(() => [
     { value: 'cn', label: trans('China') },
 ]);
 
-const realmTypes = computed(() => [
-    { value: 'pvp', label: trans('PvP') },
-    { value: 'pve', label: trans('PvE') },
-    { value: 'roleplay', label: trans('Roleplay') },
-    { value: 'rppvp', label: trans('RP-PvP') },
-    { value: 'hardcore', label: trans('Hardcore') },
-]);
+const realmTypes = computed(() =>
+    REALM_TYPES.map((value) => ({ value, label: realmTypeLabel(value) })),
+);
 
 const region = computed({
     get: () => options.value.region ?? AUTO,

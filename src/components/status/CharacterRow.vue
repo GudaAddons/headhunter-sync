@@ -7,7 +7,7 @@ import {
 } from '@lucide/vue';
 import { computed } from 'vue';
 import { Badge } from '@/components/ui/badge';
-import { ago, splitKey } from '@/lib/format';
+import { ago, foreverWorld, splitKey } from '@/lib/format';
 import { trans } from '@/lib/i18n';
 import type { CharacterStatus } from '@/types';
 
@@ -16,6 +16,10 @@ const props = defineProps<{
 }>();
 
 const who = computed(() => splitKey(props.character.key));
+
+const place = computed(
+    () => who.value.realm ?? foreverWorld(props.character.ruleset, props.character.server),
+);
 
 const RESULTS = {
     sent: { icon: CircleCheckIcon, tone: 'text-emerald-400', text: () => trans('Sent') },
@@ -43,8 +47,8 @@ const result = computed(() =>
                 <span class="truncate font-heading font-semibold tracking-wide">
                     {{ who.name }}
                 </span>
-                <span v-if="who.realm" class="text-xs text-muted-foreground">
-                    {{ who.realm }}
+                <span v-if="place" class="text-xs text-muted-foreground">
+                    {{ place }}
                 </span>
                 <Badge
                     v-if="character.last_played"

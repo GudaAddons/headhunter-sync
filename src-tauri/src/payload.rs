@@ -615,6 +615,19 @@ pub struct Home {
     pub db: Value,
 }
 
+impl Home {
+    /// The Forever server of the home ("forever|4619" is 4619).
+    pub fn server(&self) -> Option<i64> {
+        self.key.as_deref()?.strip_prefix(client_name(Client::Forever))?.strip_prefix('|')?.parse().ok()
+    }
+
+    /// The ruleset the addon detected for the home (`homes()` gives it the root player's
+    /// when that player is on the home's server).
+    pub fn ruleset(&self) -> Option<String> {
+        ruleset(&self.db[RULESET_FIELD])
+    }
+}
+
 /// Every home in the file (addon schema 2); an old flat file is one home without a key.
 /// A home without its own ruleset takes the one on the root `meta.player` when that
 /// character's server is the home's.
@@ -2261,6 +2274,17 @@ mod tests {
         let uploads = build(&era_db(), &ctx(Client::Era), |_| Sent::default()).unwrap();
         let json = serde_json::to_value(&by_key(&uploads, "Tessa-Firemaw").payload).unwrap();
         assert!(json["character"].get("ruleset_source").is_none() && json["character"].get("realm_id").is_none(), "Era unchanged");
+    }
+
+    #[test]
+    fn a_home_tells_its_server_and_detected_ruleset() {
+        let mut db = homes_db();
+        db["meta"]["player"]["ruleset"] = json!("rppvp");
+        let found = homes(&db);
+        let world: Vec<(Option<i64>, Option<String>)> = found.iter().map(|home| (home.server(), home.ruleset())).collect();
+        assert_eq!(world, vec![(Some(4619), None), (Some(4620), Some("rppvp".to_string()))]);
+        let flat = homes(&era_db());
+        assert_eq!((flat[0].server(), flat[0].ruleset()), (None, None), "an old flat file has neither");
     }
 
     #[test]
