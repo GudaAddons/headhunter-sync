@@ -18,6 +18,9 @@
 //! last played character, naming their hunter.
 //! Each WoW Forever character's own gang actions (addon `gangActions`, HH-155) go with
 //! that character, each once; what came of them comes back with the download.
+//! A character's own bounty poster whose end moved after it was sent (removed in game,
+//! the addon's `Bounties:Remove`) goes again with that character, whose copy is the
+//! owner's own that the website takes an earlier end from (`Sent::poster_ends`).
 //! Demo and simulated records are never sent.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -145,6 +148,12 @@ pub struct Sent {
     pub zones: BTreeSet<i64>,
     #[serde(default)]
     pub posters: i64,
+    /// The end each of this character's own posters had when it was last sent (the addon's
+    /// `posters[].t` -> `until`): a poster whose end moved since (removed in game, the
+    /// addon's `Bounties:Remove`) goes again, as the cursor on `t` never sends it twice. Only
+    /// the posters the addon still keeps stay.
+    #[serde(default)]
+    pub poster_ends: BTreeMap<i64, i64>,
     #[serde(default)]
     pub payments: i64,
     #[serde(default)]
@@ -771,8 +780,34 @@ pub fn build(db: &Value, ctx: &Context, sent: impl Fn(&str) -> Sent) -> Result<V
         } else {
             (Vec::new(), Vec::new())
         };
-        let bounty_posters: Vec<BountyPoster> =
-            posters_src.iter().filter(|p| !from_website(p)).filter_map(|p| bounty_poster(p, client)).collect();
+        let own_posters: Vec<&Value> =
+            values(&db["posters"]).filter(|p| !from_website(p) && text(&p["owner"]).as_deref() == Some(&key)).collect();
+        let mut moved: Vec<&Value> = own_posters
+            .iter()
+            .copied()
+            .filter(|p| match (int(&p["t"]), int(&p["until"])) {
+                (Some(t), Some(until)) => {
+                    already.poster_ends.get(&t) != Some(&until) && !posters_src.iter().any(|s| std::ptr::eq(*s, *p))
+                }
+                _ => false,
+            })
+            .collect();
+        moved.sort_by_key(|p| int(&p["t"]));
+        moved.truncate(MAX_POSTERS);
+        let bounty_posters: Vec<BountyPoster> = posters_src
+            .iter()
+            .chain(moved.iter())
+            .filter(|p| !from_website(p))
+            .filter_map(|p| bounty_poster(p, client))
+            .collect();
+        let sent_now = |p: &Value| posters_src.iter().chain(moved.iter()).any(|s| std::ptr::eq(*s, p));
+        after.poster_ends = own_posters
+            .iter()
+            .filter_map(|p| {
+                let (t, until) = (int(&p["t"])?, int(&p["until"])?);
+                if sent_now(*p) { Some((t, until)) } else { already.poster_ends.get(&t).map(|old| (t, *old)) }
+            })
+            .collect();
         let bounty_payments: Vec<BountyPayment> = payments_src.iter().filter_map(|p| bounty_payment(p, client)).collect();
         after.posters = max_t(&posters_src, already.posters);
         after.payments = max_t(&payments_src, already.payments);
@@ -1887,6 +1922,46 @@ mod tests {
         assert_eq!((pay.hunter.name.as_str(), pay.status.as_str(), pay.claimed_at, pay.t), ("Kestrel", "unpaid", 700, 800));
         assert_eq!((main.sent_after.posters, main.sent_after.payments), (600, 800));
         assert!(by_key(&uploads, "Alt-Firemaw").payload.bounty_posters.is_empty(), "only with the last character");
+    }
+
+    #[test]
+    fn sends_an_own_poster_again_once_its_end_moved() {
+        let mut db = era_db();
+        db["posters"] = json!({
+            "Tessa-Firemaw:500": { "id": "Tessa-Firemaw:500", "owner": "Tessa-Firemaw", "target": "Brute-Firemaw", "reason": 1,
+              "gold": 20000, "until": 259700, "t": 500, "origin": "local" }
+        });
+        let first = build(&db, &ctx(Client::Era), |_| Sent::default()).unwrap();
+        assert_eq!(by_key(&first, "Tessa-Firemaw").sent_after.poster_ends.get(&500), Some(&259700), "its end kept");
+        let sent: BTreeMap<String, Sent> = first.iter().map(|u| (u.key.clone(), u.sent_after.clone())).collect();
+
+        let again = build(&db, &ctx(Client::Era), |key| sent.get(key).cloned().unwrap_or_default()).unwrap();
+        assert!(again.iter().all(|u| u.payload.bounty_posters.is_empty()), "nothing moved, nothing sent again");
+
+        db["posters"]["Tessa-Firemaw:500"]["until"] = json!(900);
+        let later = build(&db, &ctx(Client::Era), |key| sent.get(key).cloned().unwrap_or_default()).unwrap();
+        let main = by_key(&later, "Tessa-Firemaw");
+        assert_eq!(main.payload.bounty_posters.len(), 1, "removed in game: sent again");
+        assert_eq!(main.payload.bounty_posters[0].until, 900);
+        assert_eq!(main.sent_after.poster_ends.get(&500), Some(&900));
+    }
+
+    #[test]
+    fn sends_an_own_poster_sent_before_its_end_was_kept_once_more() {
+        let mut db = era_db();
+        db["posters"] = json!({
+            "Tessa-Firemaw:500": { "id": "Tessa-Firemaw:500", "owner": "Tessa-Firemaw", "target": "Brute-Firemaw", "reason": 1,
+              "gold": 20000, "until": 900, "t": 500, "origin": "local" },
+            "Alt-Firemaw:520": { "id": "Alt-Firemaw:520", "owner": "Alt-Firemaw", "target": "Brute-Firemaw", "reason": 1,
+              "gold": 20000, "until": 950, "t": 520, "origin": "local" }
+        });
+        let uploads = build(&db, &ctx(Client::Era), |_| Sent { posters: 600, ..Sent::default() }).unwrap();
+        let main = by_key(&uploads, "Tessa-Firemaw");
+        assert_eq!(main.payload.bounty_posters.len(), 1, "an older version's upload kept no end: once more");
+        assert_eq!(main.payload.bounty_posters[0].until, 900);
+        let alt = by_key(&uploads, "Alt-Firemaw");
+        assert_eq!(alt.payload.bounty_posters.len(), 1, "an alt's own poster goes with the alt, its owner");
+        assert_eq!(alt.payload.bounty_posters[0].owner.name, "Alt");
     }
 
     #[test]
